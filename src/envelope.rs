@@ -96,16 +96,14 @@ pub(crate) enum Phase {
     Release,
 }
 
-/// One operator's envelope registers. TL, which the chip reads later in a
-/// sample, is with MUL (see [`crate::timing`]).
+/// One operator's envelope registers. TL and AM enable, which the chip reads
+/// later in a sample, are with DT and MUL (see [`crate::timing`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EnvelopeRegisters {
     /// Key scale, `$50` bits 7-6.
     pub(crate) key_scale: u8,
     /// Attack rate, `$50` bits 4-0.
     pub(crate) attack_rate: u8,
-    /// AM enable, `$60` bit 7.
-    pub(crate) am_enabled: bool,
     /// Decay (first decay) rate, `$60` bits 4-0.
     pub(crate) decay_rate: u8,
     /// Sustain (second decay) rate, `$70` bits 4-0.
@@ -310,14 +308,9 @@ fn attack_step(attenuation: u16, step: u8) -> u16 {
 /// The full attenuation an operator's output is scaled by: the envelope,
 /// then `TL << 3`, then the channel's AM if the operator takes it, capped at
 /// 0x3FF.
-pub(crate) fn total_attenuation(
-    envelope: u16,
-    total_level: u8,
-    registers: &EnvelopeRegisters,
-    am: u16,
-) -> u16 {
+pub(crate) fn total_attenuation(envelope: u16, total_level: u8, am_enabled: bool, am: u16) -> u16 {
     let total_level = u16::from(total_level & 0x7F) << 3;
-    let am = if registers.am_enabled { am } else { 0 };
+    let am = if am_enabled { am } else { 0 };
     (envelope + total_level + am).min(MAX_ATTENUATION)
 }
 
@@ -768,14 +761,9 @@ mod tests {
 
     #[test]
     fn total_level_and_am_add_after_the_envelope() {
-        let mut registers = registers();
-        assert_eq!(total_attenuation(0, 1, &registers, 100), 8);
-        registers.am_enabled = true;
-        assert_eq!(total_attenuation(0, 1, &registers, 100), 108);
-        assert_eq!(total_attenuation(0, 127, &registers, 0), 1016);
-        assert_eq!(
-            total_attenuation(500, 127, &registers, 126),
-            MAX_ATTENUATION
-        );
+        assert_eq!(total_attenuation(0, 1, false, 100), 8);
+        assert_eq!(total_attenuation(0, 1, true, 100), 108);
+        assert_eq!(total_attenuation(0, 127, true, 0), 1016);
+        assert_eq!(total_attenuation(500, 127, true, 126), MAX_ATTENUATION);
     }
 }

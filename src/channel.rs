@@ -50,9 +50,10 @@
 //!
 //! - The channel's 9-bit level goes through the FM output latch: a level
 //!   computed now is heard a sample later, two on channel 4 (see
-//!   [`crate::timing`]). TL, read as the operators compute, is heard on the
-//!   latch's first sample. MUL and the F-number change the phase step taken
-//!   at the end of a sample, so they are heard a sample after TL. The
+//!   [`crate::timing`]). TL, AM enable and AMS, read as the operators
+//!   compute, are heard on the latch's first sample. DT, MUL and the
+//!   F-number change the phase step taken at the end of a sample, so they
+//!   are heard a sample after TL. The
 //!   F-number takes effect with its `$A0` low byte, as Nemesis's notes
 //!   found, so an `$A4` high byte written a sample before its `$A0` is heard
 //!   a sample later than both written together. A writer that waits out the
@@ -62,11 +63,12 @@
 //! - Each operator takes up each input within the sample its write lands
 //!   before or a sample later, by its slot (see [`crate::timing`]), and a
 //!   late one computes with the value from the sample before. S1 takes
-//!   every input late: its registers, its pitch, the feedback depth from
+//!   every input late: its registers, its pitch, AMS, the feedback depth from
 //!   `$B0`, which only S1 takes, its `$28` key edges, key-on and key-off
 //!   alike, and the CSM key. S4 takes every input at once. S2 and S3 take
-//!   the key edges and most registers at once, and TL, MUL and the F-number
-//!   late on some channels. Envelope rate registers (AR, KS, D1R, D2R and
+//!   the key edges and most registers at once, and TL, DT, MUL, AM enable,
+//!   AMS and the F-number late on some channels. Envelope rate registers
+//!   (AR, KS, D1R, D2R and
 //!   RR) reach every slot a sample after TL's slot rule says, from the
 //!   values written a sample before, while a `$28` written right after
 //!   `$50` on its boundary carries KS and AR to that `$28`'s key-ons on
@@ -211,6 +213,8 @@ pub(crate) struct Channel {
     pub(crate) left: bool,
     pub(crate) right: bool,
     ams: u8,
+    /// `$B4`'s AMS a sample ago, for slots before [`Input::Pitch`] (slot 8).
+    previous_ams: u8,
     pms: u8,
     /// Each operator's `$28` key bit and the edges on their way to it.
     keys: [KeyLine; OPERATORS],
@@ -257,6 +261,7 @@ impl Channel {
             left: false,
             right: false,
             ams: 0,
+            previous_ams: 0,
             pms: 0,
             keys: std::array::from_fn(|operator| KeyLine::new(key_delay(index, operator))),
             previous_pitches: [Pitch::default(); OPERATORS],
@@ -344,7 +349,6 @@ impl Channel {
             operator.clock_envelope(keys, extra_key, heard[index].key_code(), eg_counter);
         }
 
-        let am = am_attenuation(lfo, self.ams);
         let modulators = self.modulators();
         let carriers = self.carriers();
         let feedback = if at_once(0, Input::Control) {
@@ -354,6 +358,12 @@ impl Channel {
         };
         let mut current = [0; OPERATORS];
         for target in COMPUTE_ORDER {
+            let ams = if at_once(target, Input::Pitch) {
+                self.ams
+            } else {
+                self.previous_ams
+            };
+            let am = am_attenuation(lfo, ams);
             let modulation = if target == 0 {
                 self.feedback_input(feedback)
             } else {
@@ -384,6 +394,7 @@ impl Channel {
         self.previous_pitches = pitches.map(|registers| registers.pitch());
         self.previous_feedback = self.feedback;
         self.previous_algorithm = self.algorithm;
+        self.previous_ams = self.ams;
         self.previous_extra_key = extra_key;
         self.pitch.end_boundary();
         let computed = mix(current, carriers);

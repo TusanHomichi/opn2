@@ -49,27 +49,31 @@ pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
     }
 }
 
-/// DT and the envelope registers. The rate registers (KS, AR, D1R, D2R and
-/// RR) have their own timing within this group (see [`Operator::take_up`]).
+/// The envelope registers taken up through [`Input::Control`] and
+/// [`Input::Rates`]: the rate registers (KS, AR, D1R, D2R and RR) have
+/// their own timing within this group (see [`Operator::take_up`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControlRegisters {
-    /// Detune, `$30` bits 6-4.
-    detune: u8,
     pub(crate) envelope: EnvelopeRegisters,
 }
 
-/// The registers an operator takes up as [`Input::Scale`]: TL and MUL.
+/// The registers an operator takes up as [`Input::Scale`] (slot 14): DT,
+/// MUL, TL and AM enable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScaleRegisters {
-    /// Total level, `$40` bits 6-0.
-    pub(crate) total_level: u8,
+    /// Detune, `$30` bits 6-4.
+    detune: u8,
     /// Multiple, `$30` bits 3-0.
     multiple: u8,
+    /// Total level, `$40` bits 6-0.
+    pub(crate) total_level: u8,
+    /// AM enable, `$60` bit 7.
+    pub(crate) am_enabled: bool,
 }
 
 /// One operator's registers, `$30`..=`$90`, grouped by when the chip takes
-/// them up (see [`crate::timing`]). `$30` splits: DT is a control input,
-/// MUL a scale input.
+/// them up (see [`crate::timing`]). `$60` splits: AM enable is a scale
+/// input, D1R a rate input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OperatorRegisters {
     pub(crate) control: ControlRegisters,
@@ -83,7 +87,7 @@ impl OperatorRegisters {
         let envelope = &mut self.control.envelope;
         match group {
             0x3 => {
-                self.control.detune = (value >> 4) & 7;
+                self.scale.detune = (value >> 4) & 7;
                 self.scale.multiple = value & 15;
             }
             0x4 => self.scale.total_level = value & 0x7F,
@@ -92,7 +96,7 @@ impl OperatorRegisters {
                 envelope.attack_rate = value & 31;
             }
             0x6 => {
-                envelope.am_enabled = value & 0x80 != 0;
+                self.scale.am_enabled = value & 0x80 != 0;
                 envelope.decay_rate = value & 31;
             }
             0x7 => envelope.sustain_rate = value & 31,
@@ -275,17 +279,16 @@ impl Operator {
     pub(crate) fn output(&self, modulation: i32, am: u16) -> i32 {
         let registers = &self.registers.control.envelope;
         let envelope = self.envelope.output(registers);
-        let total_level = self.registers.scale.total_level;
-        let attenuation = total_attenuation(envelope, total_level, registers, am);
+        let scale = &self.registers.scale;
+        let attenuation = total_attenuation(envelope, scale.total_level, scale.am_enabled, am);
         let phase = phase::phase_output(self.phase).wrapping_add_signed(modulation >> 1);
         sine_unit(phase, attenuation)
     }
 
     /// Advances the phase counter by one native sample.
     pub(crate) fn advance(&mut self, pitch: Pitch, vibrato: i32) {
-        let registers = &self.registers;
-        let (detune, multiple) = (registers.control.detune, registers.scale.multiple);
-        let increment = phase::increment(pitch, vibrato, detune, multiple);
+        let scale = &self.registers.scale;
+        let increment = phase::increment(pitch, vibrato, scale.detune, scale.multiple);
         self.phase = phase::advance(self.phase, increment);
     }
 
@@ -431,21 +434,40 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_decay_writes_leave_am_on_the_control_clock() {
+    fn consecutive_decay_writes_take_am_on_scale_not_control() {
         let mut op = Operator::default();
         op.write(0x6, 8);
         op.take_up_all();
-        // Keep AM on its original control timing when the first decay
-        // rate is delayed. Neither pending rate may be overwritten.
+        // AM enable uses Input::Scale (slot 14), not Control (slot 6), while
+        // D1R stays buffered on Input::Rates. Neither pending rate may be
+        // overwritten.
+        let mut prev_am = false;
         for (am, written, previous) in [(true, 28, 8), (false, 13, 28), (true, 24, 13)] {
             op.write(0x6, written | if am { 0x80 } else { 0 });
             op.take_up(|input| input == Input::Control);
-            assert_eq!(op.registers.control.envelope.am_enabled, am);
+            assert_eq!(op.registers.scale.am_enabled, prev_am);
+            op.take_up(|input| input == Input::Scale);
+            assert_eq!(op.registers.scale.am_enabled, am);
             op.end_sample();
             assert_eq!(op.registers.control.envelope.decay_rate, previous);
+            prev_am = am;
         }
         op.end_sample();
         assert_eq!(op.registers.control.envelope.decay_rate, 24);
+    }
+
+    #[test]
+    fn detune_and_multiple_both_take_up_on_scale_not_control() {
+        let mut op = Operator::default();
+        op.write(0x3, 0x12);
+        op.take_up_all();
+        op.write(0x3, 0x75);
+        op.take_up(|input| input == Input::Control);
+        assert_eq!(op.registers.scale.detune, 1);
+        assert_eq!(op.registers.scale.multiple, 2);
+        op.take_up(|input| input == Input::Scale);
+        assert_eq!(op.registers.scale.detune, 7);
+        assert_eq!(op.registers.scale.multiple, 5);
     }
 
     #[test]

@@ -28,17 +28,18 @@
 //! first slot: a write landing on a sample boundary reaches the slots from
 //! there on within the sample, and the ones before it a sample later. The
 //! first slot for key edges and most registers is 6, so S1 alone is late.
-//! TL, MUL and the algorithm's modulator and carrier choices use slot 14.
-//! Modulator selection uses the operator slot. Carrier selection uses
-//! the accumulator slot, twelve slots later (see [`crate::channel`]).
-//! The F-number uses slot 8 for a lone `$A0`, or 16 for an `$A0`
-//! written right after its `$A4`. That an `$A0`
-//! lands later behind its `$A4` reads as the chip taking the two writes in
-//! turn, but only that pair was measured. This model gives every other
-//! write the first slot of its input whatever else was written with it.
-//! DT is on slot 6 though MUL, in the same register, is on 14: the
-//! black-box comparison found DT's latencies unchanged where MUL's moved.
-//! SL, AM and SSG remain on slot 6.
+//! DT, MUL, TL, AM enable (`$60` bit 7) and the algorithm's modulator and
+//! carrier choices use slot 14. Modulator selection uses the operator slot.
+//! Carrier selection uses the accumulator slot, twelve slots later (see
+//! [`crate::channel`]). AMS (`$B4` bits 5-4) and the F-number from a lone
+//! `$A0` use slot 8, and an `$A0` written right after its `$A4` uses slot
+//! 16. That an `$A0` lands later behind its `$A4` reads as the chip taking
+//! the two writes in turn, but only that pair was measured. This model
+//! gives every other write the first slot of its input whatever else was
+//! written with it. DT shares MUL's slot-14 timing (measured across all 24
+//! slots with detune overflow and normal-pitch writes; an earlier small
+//! detune write at MUL 1 took many samples to cross a phase step and hid
+//! the split). SL and SSG remain on slot 6.
 //!
 //! All five envelope rate registers (AR, KS, D1R, D2R and RR) share a
 //! delay. Swept across all 24 slots, active-note changes to AR, KS (in
@@ -46,8 +47,8 @@
 //! envelope updates and share the same 1-sample buffered line: slots 14
 //! and on take a write up on the sample after the boundary it lands on,
 //! and slots 0-13 a sample later still. Writes to D1R leave the AM enable
-//! bit in `$60` on the control timing, and writes to RR leave SL in `$80`
-//! on the control timing.
+//! bit in `$60` on the scale timing (slot 14), and writes to RR leave SL
+//! in `$80` on the control timing (slot 6).
 //!
 //! Writes of AR 24, 26 or 28 timed during an AR 14 attack at
 //! key code 18, landing on each of 240 consecutive samples, fit TL's
@@ -86,17 +87,18 @@
 /// within the sample it lands before (see the module notes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
-    /// `$28` key edges, the CSM key, FB, DT and the envelope's non-rate
-    /// registers except TL (AM, SL, SSG). These control inputs start at slot 6.
+    /// `$28` key edges, the CSM key, FB, SL and SSG. These control inputs
+    /// start at slot 6.
     Control,
     /// AR, KS, D1R, D2R and RR start at slot 14, a sample behind TL. A
     /// key-on immediately following a `$50` write can carry KS and AR sooner.
     Rates,
-    /// TL, MUL and algorithm routing change at slot 14. Check modulators
-    /// at the operator slot and carriers at the accumulator slot.
+    /// DT, MUL, TL, AM enable (`$60` bit 7) and algorithm routing change at
+    /// slot 14. Check modulators at the operator slot and carriers at the
+    /// accumulator slot.
     Scale,
-    /// The F-number and block from an `$A0` written without its `$A4`:
-    /// slot 8.
+    /// AMS (`$B4` bits 5-4) and the F-number and block from an `$A0` written
+    /// without its `$A4`: slot 8.
     Pitch,
     /// The F-number and block from an `$A0` written right after its `$A4`
     /// on the same boundary: slot 16.
@@ -264,6 +266,7 @@ mod tests {
             let late = usize::from(slot < 14);
             assert_eq!(Input::Scale.delay(slot), late, "slot {slot}");
             assert_eq!(Input::Rates.delay(slot), 1 + late, "slot {slot}");
+            assert_eq!(Input::Pitch.delay(slot), usize::from(slot < 8));
             assert_eq!(Input::Control.delay(slot), usize::from(slot < 6));
         }
     }
