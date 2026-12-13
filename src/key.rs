@@ -19,9 +19,10 @@
 //! between the same two samples cancels the second, which keeps the line
 //! short and leaves the envelope in the register's final state.
 //!
-//! **AR riding a key-on.** A `$28` written right after an AR on one
-//! boundary carries that AR with its key-on edge, for the slots whose key
-//! edge would otherwise arrive before the AR does (see [`crate::timing`]).
+//! **KS/AR riding a key-on.** A `$28` written right after `$50` on one
+//! boundary carries that KS and AR with its key-on edge, for the slots whose
+//! key edge would otherwise arrive before the rate registers do (see
+//! [`crate::timing`]).
 
 use crate::timing::{Delay, MAX_KEY_DELAY};
 
@@ -58,12 +59,19 @@ impl Edges {
     }
 }
 
+/// KS and AR from a `$50` write carried by a same-boundary `$28` key-on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttackWrite {
+    pub(crate) key_scale: u8,
+    pub(crate) attack_rate: u8,
+}
+
 /// What one boundary's `$28` writes send one operator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Written {
     edges: Edges,
-    /// The AR a key-on edge among them carries.
-    attack_rate: Option<u8>,
+    /// The KS and AR a key-on edge among them carries.
+    attack: Option<AttackWrite>,
 }
 
 /// What the envelope sees of `$28` in one sample.
@@ -73,9 +81,9 @@ pub(crate) struct KeyInput {
     pub(crate) edges: Edges,
     /// The key state they leave, held until the next edge.
     pub(crate) level: bool,
-    /// The AR written right before the `$28` that made a key-on edge among
-    /// them, on that write's boundary, for the key-on to start with.
-    pub(crate) attack_rate: Option<u8>,
+    /// The KS and AR written right before the `$28` that made a key-on edge
+    /// among them, on that write's boundary, for the key-on to start with.
+    pub(crate) attack: Option<AttackWrite>,
 }
 
 impl KeyInput {
@@ -85,17 +93,17 @@ impl KeyInput {
         KeyInput {
             edges: Edges::None,
             level,
-            attack_rate: None,
+            attack: None,
         }
     }
 
-    /// Edges arriving this sample, carrying no AR.
+    /// Edges arriving this sample, carrying no `$50` write.
     #[cfg(test)]
     pub(crate) fn edges(edges: Edges, level: bool) -> Self {
         KeyInput {
             edges,
             level,
-            attack_rate: None,
+            attack: None,
         }
     }
 }
@@ -130,28 +138,28 @@ impl KeyLine {
         self.register
     }
 
-    /// A `$28` write of this operator's bit. `attack_rate` is an AR written
+    /// A `$28` write of this operator's bit. `attack` is a `$50` KS/AR written
     /// before it on this boundary, which a key-on edge it makes carries.
-    pub(crate) fn write(&mut self, on: bool, attack_rate: Option<u8>) {
+    pub(crate) fn write(&mut self, on: bool, attack: Option<AttackWrite>) {
         if on != self.register {
             self.register = on;
             self.written.edges = self.written.edges.then(on);
-            if on && attack_rate.is_some() {
-                self.written.attack_rate = attack_rate;
+            if on && attack.is_some() {
+                self.written.attack = attack;
             }
         }
     }
 
     /// Advances one sample and returns what reaches the envelope.
     pub(crate) fn clock(&mut self) -> KeyInput {
-        let Written { edges, attack_rate } = self.line.push(std::mem::take(&mut self.written));
+        let Written { edges, attack } = self.line.push(std::mem::take(&mut self.written));
         if let Some(last) = edges.states().last() {
             self.delivered = last;
         }
         KeyInput {
             edges,
             level: self.delivered,
-            attack_rate,
+            attack,
         }
     }
 }
@@ -250,31 +258,33 @@ mod tests {
     #[test]
     fn only_a_key_on_edge_carries_the_ar_written_before_it() {
         let mut line = KeyLine::new(1);
-        line.write(true, Some(31));
-        let carried: Vec<_> = run(&mut line, 3)
-            .iter()
-            .map(|input| input.attack_rate)
-            .collect();
-        assert_eq!(carried, [None, Some(31), None]);
-        line.write(true, Some(20));
-        line.write(false, Some(20));
-        line.write(false, Some(20));
-        let carried: Vec<_> = run(&mut line, 3)
-            .iter()
-            .map(|input| input.attack_rate)
-            .collect();
+        let fast = AttackWrite {
+            key_scale: 3,
+            attack_rate: 31,
+        };
+        let mid = AttackWrite {
+            key_scale: 0,
+            attack_rate: 20,
+        };
+        let slow = AttackWrite {
+            key_scale: 2,
+            attack_rate: 7,
+        };
+        line.write(true, Some(fast));
+        let carried: Vec<_> = run(&mut line, 3).iter().map(|input| input.attack).collect();
+        assert_eq!(carried, [None, Some(fast), None]);
+        line.write(true, Some(mid));
+        line.write(false, Some(mid));
+        line.write(false, Some(mid));
+        let carried: Vec<_> = run(&mut line, 3).iter().map(|input| input.attack).collect();
         assert_eq!(carried, [None; 3], "a rewrite and a key-off carry nothing");
         line.write(true, None);
-        assert!(
-            run(&mut line, 3)
-                .iter()
-                .all(|input| input.attack_rate.is_none())
-        );
+        assert!(run(&mut line, 3).iter().all(|input| input.attack.is_none()));
         line.write(false, None);
-        line.write(true, Some(7));
+        line.write(true, Some(slow));
         let inputs = run(&mut line, 3);
         assert_eq!(inputs[1].edges, Edges::Pair(false));
-        assert_eq!(inputs[1].attack_rate, Some(7), "a re-key carries it");
+        assert_eq!(inputs[1].attack, Some(slow), "a re-key carries it");
     }
 
     #[test]

@@ -66,10 +66,11 @@
 //!   `$B0`, which only S1 takes, its `$28` key edges, key-on and key-off
 //!   alike, and the CSM key. S4 takes every input at once. S2 and S3 take
 //!   the key edges and most registers at once, and TL, MUL and the F-number
-//!   late on some channels. AR reaches every slot a sample after TL's slot
-//!   rule says, from the value written a sample before, but a `$28`
-//!   written right after it on its boundary carries it to that `$28`'s
-//!   key-ons on every slot. No measurement covers the CSM key: this model
+//!   late on some channels. Envelope rate registers (AR, KS, D1R, D2R and
+//!   RR) reach every slot a sample after TL's slot rule says, from the
+//!   values written a sample before, while a `$28` written right after
+//!   `$50` on its boundary carries KS and AR to that `$28`'s key-ons on
+//!   every slot. No measurement covers the CSM key: this model
 //!   takes it with the key edges, so a CSM key-on never meets registers S1
 //!   has not taken up yet.
 //! - Operators sample the algorithm in `$B0` at two points. Modulation
@@ -278,16 +279,16 @@ impl Channel {
     }
 
     /// `$28`'s slot bits for this channel: bits 4-7 key S1-S4. An operator
-    /// whose key edge would arrive before an AR written right before this
-    /// `$28` gets that AR with its key-on (see [`crate::timing`]).
+    /// whose key edge would arrive before a `$50` KS/AR written right before
+    /// this `$28` gets that KS/AR with its key-on (see [`crate::timing`]).
     pub(crate) fn write_keys(&mut self, value: u8) {
         for (index, line) in self.keys.iter_mut().enumerate() {
             let outruns =
-                key_delay(self.index, index) < Input::AttackDecay.delay(slot(self.index, index));
-            let attack_rate = self.operators[index]
-                .attack_rate_written_on_boundary()
+                key_delay(self.index, index) < Input::Rates.delay(slot(self.index, index));
+            let attack = self.operators[index]
+                .attack_written_on_boundary()
                 .filter(|_| outruns);
-            line.write(value & (0x10 << index) != 0, attack_rate);
+            line.write(value & (0x10 << index) != 0, attack);
         }
     }
 
@@ -588,7 +589,7 @@ mod tests {
     fn s1_takes_every_input_a_sample_late_and_s4_none() {
         let inputs = [
             Input::Control,
-            Input::AttackDecay,
+            Input::Rates,
             Input::Scale,
             Input::Pitch,
             Input::PairedPitch,
@@ -645,7 +646,7 @@ mod tests {
         for index in 0..CHANNELS {
             for operator in 0..OPERATORS {
                 let slot = slot(index, operator);
-                let outruns = key_delay(index, operator) < Input::AttackDecay.delay(slot);
+                let outruns = key_delay(index, operator) < Input::Rates.delay(slot);
                 assert_eq!(outruns, (8..12).contains(&slot), "slot {slot}");
             }
         }
@@ -687,6 +688,145 @@ mod tests {
                         attack[keyed].1 == 0,
                         !stalls,
                         "channel {} S{}, AR first: {ar_first}",
+                        index + 1,
+                        operator + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ks_d2r_and_rr_reach_slots_14_and_on_a_sample_after_write_and_the_others_two() {
+        use crate::envelope::Phase;
+        let high = Pitch { fnum: 0, block: 7 }; // key_code 28
+        for index in 0..CHANNELS {
+            for operator in 0..OPERATORS {
+                let expected = if slot(index, operator) >= 14 { 1 } else { 2 };
+                // KS 0 -> 3 across all four phases (counter 1: rate <= 37 steps 0, rate >= 60 steps 8)
+                for phase in [Phase::Attack, Phase::Decay, Phase::Sustain, Phase::Release] {
+                    for at in 0..4usize {
+                        let mut channel = Channel::new(index);
+                        let op = &mut channel.operators[operator];
+                        op.write(0x5, 16); // KS 0, AR 16
+                        op.write(0x6, 16); // D1R 16
+                        op.write(0x7, 16); // D2R 16
+                        op.write(0x8, 0xF8); // SL 15, RR 8
+                        op.take_up_all();
+                        op.envelope.phase = phase;
+                        op.envelope.attenuation = if phase == Phase::Attack { 0x200 } else { 0 };
+                        channel.previous_pitches = [high; OPERATORS];
+                        channel.operators[operator].write(0x5, (3 << 6) | 16);
+                        for sample in 0..=at {
+                            let eg = (sample == at).then_some(1u16);
+                            channel.clock(
+                                [PitchRegisters::holding(high); OPERATORS],
+                                LfoOutput::default(),
+                                eg,
+                                false,
+                            );
+                        }
+                        let start = if phase == Phase::Attack { 0x200 } else { 0 };
+                        let stepped = channel.operators[operator].envelope.attenuation != start;
+                        assert_eq!(
+                            stepped,
+                            at >= expected,
+                            "KS {phase:?} ch{} S{} (slot {}) at {at}",
+                            index + 1,
+                            operator + 1,
+                            slot(index, operator)
+                        );
+                    }
+                }
+                // D2R 0 -> 31 in Sustain, RR 0 -> 15 in Release
+                for (phase, reg, val) in
+                    [(Phase::Sustain, 0x7u8, 31u8), (Phase::Release, 0x8, 0xFF)]
+                {
+                    for at in 0..4usize {
+                        let mut channel = Channel::new(index);
+                        let op = &mut channel.operators[operator];
+                        op.write(0x5, 31);
+                        op.write(0x7, 0);
+                        op.write(0x8, 0xF0);
+                        op.take_up_all();
+                        op.envelope.phase = phase;
+                        op.envelope.attenuation = 0;
+                        channel.operators[operator].write(reg, val);
+                        for sample in 0..=at {
+                            let eg = (sample == at).then_some(1u16);
+                            channel.clock(
+                                [PitchRegisters::default(); OPERATORS],
+                                LfoOutput::default(),
+                                eg,
+                                false,
+                            );
+                        }
+                        let stepped = channel.operators[operator].envelope.attenuation == 8;
+                        assert_eq!(
+                            stepped,
+                            at >= expected,
+                            "{phase:?} reg ${reg:X}0 ch{} S{} (slot {}) at {at}",
+                            index + 1,
+                            operator + 1,
+                            slot(index, operator)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_on_written_right_after_ks_carries_it_where_it_outruns_rates() {
+        // AR 17 at key_code 30 (block 7, fnum 0x400): KS 0 gives rate 37 (slow),
+        // KS 3 gives rate 63 (instant). Changing only KS right before `$28`
+        // reaches every slot's key-on; after `$28` it misses slots 8-11.
+        let high = Pitch {
+            fnum: 0x400,
+            block: 7,
+        };
+        for index in 0..CHANNELS {
+            for operator in 0..OPERATORS {
+                for ks_first in [true, false] {
+                    let mut channel = Channel::new(index);
+                    channel.operators[operator].write(0x5, 17); // KS 0, AR 17
+                    channel.operators[operator].take_up_all();
+                    // Settle heard pitch to `high`.
+                    for _ in 0..2 {
+                        channel.clock(
+                            [PitchRegisters::holding(high); OPERATORS],
+                            LfoOutput::default(),
+                            None,
+                            false,
+                        );
+                    }
+                    if ks_first {
+                        channel.operators[operator].write(0x5, (3 << 6) | 17);
+                        channel.write_keys(0x10 << operator);
+                    } else {
+                        channel.write_keys(0x10 << operator);
+                        channel.operators[operator].write(0x5, (3 << 6) | 17);
+                    }
+                    let mut attack = Vec::new();
+                    for _ in 0..4 {
+                        channel.clock(
+                            [PitchRegisters::holding(high); OPERATORS],
+                            LfoOutput::default(),
+                            None,
+                            false,
+                        );
+                        let envelope = channel.operators[operator].envelope;
+                        attack.push((envelope.phase, envelope.attenuation));
+                    }
+                    let keyed = attack
+                        .iter()
+                        .position(|&(phase, _)| phase != crate::envelope::Phase::Release)
+                        .expect("keyed on");
+                    let missed = !ks_first && (8..12).contains(&slot(index, operator));
+                    assert_eq!(
+                        attack[keyed].1 == 0,
+                        !missed,
+                        "ch{} S{}, KS first: {ks_first}",
                         index + 1,
                         operator + 1
                     );
