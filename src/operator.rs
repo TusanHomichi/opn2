@@ -49,8 +49,8 @@ pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
     }
 }
 
-/// The registers an operator takes up as [`Input::Control`]: DT and the
-/// envelope's.
+/// DT and the envelope registers. AR and D1R have their own timing
+/// within this group (see [`Operator::take_up`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControlRegisters {
     /// Detune, `$30` bits 6-4.
@@ -116,9 +116,10 @@ pub(crate) struct Operator {
     /// (see [`crate::channel`]).
     registers: OperatorRegisters,
     pub(crate) envelope: Envelope,
-    /// AR as written at the end of the previous sample: what
-    /// [`Input::Attack`] takes up, a sample behind the other inputs.
+    /// Rates at the end of the previous sample, taken up together
+    /// on [`Input::AttackDecay`]. Only AR can ride a key edge.
     attack_rate_line: u8,
+    decay_rate_line: u8,
     /// The 20-bit phase counter.
     phase: u32,
     /// The key state the envelope last saw: `$28` or the CSM key. Edges
@@ -135,15 +136,19 @@ impl Operator {
     }
 
     /// Starts computing with the registers of the inputs `taken` picks: as
-    /// last written, but AR as written a sample earlier.
+    /// last written, with AR and D1R from a sample earlier.
     pub(crate) fn take_up(&mut self, taken: impl Fn(Input) -> bool) {
         if taken(Input::Control) {
-            let attack_rate = self.registers.control.envelope.attack_rate;
+            let current = self.registers.control.envelope;
             self.registers.control = self.written.control;
-            self.registers.control.envelope.attack_rate = attack_rate;
+            let envelope = &mut self.registers.control.envelope;
+            envelope.attack_rate = current.attack_rate;
+            envelope.decay_rate = current.decay_rate;
         }
-        if taken(Input::Attack) {
-            self.registers.control.envelope.attack_rate = self.attack_rate_line;
+        if taken(Input::AttackDecay) {
+            let envelope = &mut self.registers.control.envelope;
+            envelope.attack_rate = self.attack_rate_line;
+            envelope.decay_rate = self.decay_rate_line;
         }
         if taken(Input::Scale) {
             self.registers.scale = self.written.scale;
@@ -157,11 +162,12 @@ impl Operator {
         (written != self.attack_rate_line).then_some(written)
     }
 
-    /// Ends a sample: every input takes up its registers, and AR as written
-    /// now starts on its way to the next sample's [`Input::Attack`].
+    /// Finish taking up this sample's inputs before advancing AR and D1R.
     pub(crate) fn end_sample(&mut self) {
         self.take_up(|_| true);
-        self.attack_rate_line = self.written.control.envelope.attack_rate;
+        let written = self.written.control.envelope;
+        self.attack_rate_line = written.attack_rate;
+        self.decay_rate_line = written.decay_rate;
     }
 
     /// Starts computing with every register as last written, as long
@@ -390,6 +396,24 @@ mod tests {
         );
         operator.clock_envelope(KeyInput::held(false), false, 0, None);
         assert_eq!(operator.envelope.phase, crate::envelope::Phase::Release);
+    }
+
+    #[test]
+    fn consecutive_decay_writes_leave_am_on_the_control_clock() {
+        let mut op = Operator::default();
+        op.write(0x6, 8);
+        op.take_up_all();
+        // Keep AM on its original control timing when the first decay
+        // rate is delayed. Neither pending rate may be overwritten.
+        for (am, written, previous) in [(true, 28, 8), (false, 13, 28), (true, 24, 13)] {
+            op.write(0x6, written | if am { 0x80 } else { 0 });
+            op.take_up(|input| input == Input::Control);
+            assert_eq!(op.registers.control.envelope.am_enabled, am);
+            op.end_sample();
+            assert_eq!(op.registers.control.envelope.decay_rate, previous);
+        }
+        op.end_sample();
+        assert_eq!(op.registers.control.envelope.decay_rate, 24);
     }
 
     #[test]

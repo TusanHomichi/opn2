@@ -80,13 +80,13 @@
 //! sample late (see the `timing` module): S1 every one, S4 none, and S2 and
 //! S3 TL, MUL, the algorithm's choice of their modulators and the F-number
 //! on some channels, the F-number on more of
-//! them when its `$A0` lands right behind its `$A4`. AR comes a sample later
-//! still, on every slot: its slot rule is TL's, from the value written a
-//! sample before. So a key-on reaching the envelope on the sample AR is
-//! written still finds the old AR, on every channel and slot, unless the AR
-//! was written right before the key-on's own `$28`, on its boundary: that
-//! `$28` carries it to every slot's key-on. On S1 and S4, against
-//! channel 1, channel 2 hears every write a sample later. Channels 3 and 5
+//! them when its `$A0` lands right behind its `$A4`. AR and D1R use TL's
+//! slot rule with the values written a sample earlier. A key-on that
+//! reaches the envelope when AR is written still finds the old AR on
+//! every slot, unless the write immediately preceded that key-on's `$28`
+//! on the same boundary. Then `$28` carries the new AR to every slot.
+//! On S1 and S4, against channel 1, channel 2 hears every write a
+//! sample later. Channels 3 and 5
 //! hear a key-on a sample sooner and every other write the same. Channel 4
 //! hears a key-on the same, pan the same, and TL, MUL, the F-number, FB and
 //! envelope steps a sample later. Channel 6 is channel 4 with pan a sample

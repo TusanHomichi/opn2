@@ -36,9 +36,14 @@
 //! write the first slot of its input whatever else was written with it.
 //! DT is on slot 6 though MUL, in the same register, is on 14: the
 //! black-box comparison found DT's latencies unchanged where MUL's moved.
-//! D1R, D2R, RR, SL and KS are on slot 6 for the same reason.
+//! D2R, RR, SL and KS use slot 6.
 //!
-//! AR is not. Writes of AR 24, 26 or 28 timed during an AR 14 attack at
+//! The attack and first decay rates share a delay. A D1R change from
+//! 28 to 8, swept over 12 consecutive samples on each of the 24 slots,
+//! hits the same envelope updates as an AR change. Writes to D1R leave
+//! the AM enable bit in the same register on the control timing.
+//!
+//! Writes of AR 24, 26 or 28 timed during an AR 14 attack at
 //! key code 18, landing on each of 240 consecutive samples, fit TL's
 //! slot rule applied to the value written a sample earlier: slots 14 and on
 //! take a write up on the sample after the boundary it lands on, and the
@@ -76,13 +81,11 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
     /// `$28` key edges, the CSM key, FB, DT and the envelope's registers
-    /// but AR and TL: slot 6.
+    /// except AR, D1R and TL. These control inputs start at slot 6.
     Control,
-    /// AR: slot 14, as written a sample before the boundary, so a write
-    /// reaches each slot a sample after TL's would. A key-on whose `$28`
-    /// lands right behind the write carries it sooner (see the module
-    /// notes).
-    Attack,
+    /// AR and D1R start at slot 14, a sample behind TL. A key-on
+    /// immediately following an AR write can carry the AR sooner.
+    AttackDecay,
     /// TL, MUL and the algorithm's choice of each operator's modulators:
     /// slot 14.
     Scale,
@@ -101,7 +104,7 @@ impl Input {
         match self {
             Input::Control => 6,
             Input::Pitch => 8,
-            Input::Attack | Input::Scale => 14,
+            Input::AttackDecay | Input::Scale => 14,
             Input::PairedPitch => 16,
         }
     }
@@ -114,9 +117,9 @@ impl Input {
 
     /// Samples from the boundary a write lands on to the first sample the
     /// operator in `slot` computes with it: none or one by the slot rule,
-    /// and for AR one more, for the sample it waits before the rule.
+    /// and one more for the sample AR and D1R spend waiting.
     pub(crate) const fn delay(self, slot: usize) -> usize {
-        let behind = matches!(self, Input::Attack) as usize;
+        let behind = matches!(self, Input::AttackDecay) as usize;
         behind + !self.reaches_at_once(slot) as usize
     }
 }
@@ -254,7 +257,7 @@ mod tests {
         for slot in 0..24 {
             let late = usize::from(slot < 14);
             assert_eq!(Input::Scale.delay(slot), late, "slot {slot}");
-            assert_eq!(Input::Attack.delay(slot), 1 + late, "slot {slot}");
+            assert_eq!(Input::AttackDecay.delay(slot), 1 + late, "slot {slot}");
             assert_eq!(Input::Control.delay(slot), usize::from(slot < 6));
         }
     }

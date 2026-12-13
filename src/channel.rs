@@ -290,7 +290,7 @@ impl Channel {
     pub(crate) fn write_keys(&mut self, value: u8) {
         for (index, line) in self.keys.iter_mut().enumerate() {
             let outruns =
-                key_delay(self.index, index) < Input::Attack.delay(slot(self.index, index));
+                key_delay(self.index, index) < Input::AttackDecay.delay(slot(self.index, index));
             let attack_rate = self.operators[index]
                 .attack_rate_written_on_boundary()
                 .filter(|_| outruns);
@@ -585,7 +585,7 @@ mod tests {
     fn s1_takes_every_input_a_sample_late_and_s4_none() {
         let inputs = [
             Input::Control,
-            Input::Attack,
+            Input::AttackDecay,
             Input::Scale,
             Input::Pitch,
             Input::PairedPitch,
@@ -642,7 +642,7 @@ mod tests {
         for index in 0..CHANNELS {
             for operator in 0..OPERATORS {
                 let slot = slot(index, operator);
-                let outruns = key_delay(index, operator) < Input::Attack.delay(slot);
+                let outruns = key_delay(index, operator) < Input::AttackDecay.delay(slot);
                 assert_eq!(outruns, (8..12).contains(&slot), "slot {slot}");
             }
         }

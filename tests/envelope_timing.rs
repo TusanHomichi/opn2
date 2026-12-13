@@ -260,23 +260,21 @@ fn ar_written(
     samples
 }
 
-/// The samples after its landing at which an operator takes up an AR
-/// write: TL's slot rule, from the value written a sample earlier.
-fn ar_pickup(slot: usize) -> usize {
+/// Measured delay for an AR or D1R write, in native samples.
+fn attack_decay_pickup(slot: usize) -> usize {
     if slot >= 14 { 1 } else { 2 }
 }
 
-/// The same for a write on the slot rule of the other envelope rates,
-/// which the chip was compared against.
-fn rate_pickup(slot: usize) -> usize {
+/// Control timing used as the baseline for the attack sweep.
+fn control_pickup(slot: usize) -> usize {
     usize::from(slot < 6)
 }
 
 #[test]
 fn an_ar_write_reaches_slots_14_and_on_a_sample_after_it_lands_and_the_others_two() {
     // Measured landing before each of samples 202 to 441: against writes
-    // taken up as D1R's are, on the landing sample and on S1 a sample
-    // later, the chip differs
+    // taken up on the landing sample and on S1 a sample later,
+    // the chip differs
     // on slots 0-5 only for landings one sample past a multiple of 3, on
     // slots 6-13 for those and the next, and on slots 14-23 only for the
     // next. Those are the landings for which taking the write up a sample
@@ -290,7 +288,7 @@ fn an_ar_write_reaches_slots_14_and_on_a_sample_after_it_lands_and_the_others_tw
         for operator in 0..4 {
             let slot = slot(channel, operator);
             let name = format!("channel {} S{}", channel + 1, operator + 1);
-            let old_offset = ar_pickup(slot) - rate_pickup(slot);
+            let old_offset = attack_decay_pickup(slot) - control_pickup(slot);
             let mut keyed = lone(
                 channel,
                 operator,
@@ -686,5 +684,55 @@ fn the_silence_band_changes_the_first_sample_of_a_second_attack() {
         let fresh = from_tail(channel, operator, 0, 380, 2, true);
         let held = from_tail(channel, operator, 0, 380, 2, false);
         assert_ne!(fresh, held);
+    }
+}
+
+/// Against the aligned black-box sweep, moving the D1R change one sample
+/// later is audible exactly when it moves off an update. These are native
+/// sample positions from reset, with the key-on at 200 and only a single
+/// carrier enabled. The write keeps AM off and leaves SL at 15.
+#[test]
+fn a_decay_rate_write_crosses_the_measured_update_for_each_slot() {
+    for channel in 0..6 {
+        for operator in 0..4 {
+            let patch = Operator {
+                am_decay: 28,
+                sustain_rate: 28,
+                ..HELD
+            };
+            let mut active = lone(channel, operator, patch, 4, 1024);
+            render(&mut active, 200);
+            key(&mut active, channel, 0xF);
+            render(&mut active, 150);
+            let sample = |delay| {
+                let mut chip = active.clone();
+                let mut wave = render(&mut chip, delay);
+                write_operator_register(&mut chip, channel, operator, 0x60, 8);
+                wave.extend(render(&mut chip, 96 - delay));
+                wave
+            };
+            let mut before = sample(0);
+            let mut distinct = 0;
+            for delay in 0..12 {
+                let after = sample(delay + 1);
+                let landing = 350 + delay;
+                let id = slot(channel, operator);
+                let heard = first_difference(&before, &after);
+                // Slots 0–13 first use D1R two samples after the write,
+                // slots 14–23 one sample after it.
+                let at_update = (landing + attack_decay_pickup(id)) % 3 == 2;
+                assert_eq!(
+                    heard.is_some(),
+                    at_update,
+                    "slot {id}, landing {landing}, first difference {heard:?}"
+                );
+                if let Some(first) = heard {
+                    assert!(first >= delay, "changed before the write");
+                    distinct += 1;
+                }
+                before = after;
+            }
+            assert_eq!(distinct, 4);
+        }
     }
 }
