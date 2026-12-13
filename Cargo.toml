@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/TusanHomichi/opn2"
+readme = "README.md"
 description = "A dependency-free Rust emulator of the Yamaha YM2612 and YM3438 FM synthesizers"
 keywords = ["opn2", "ym2612", "ym3438", "fm", "synthesizer"]
 categories = ["multimedia::audio", "emulators"]
@@ -18,3 +19,9 @@ todo = "deny"
 unimplemented = "deny"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+
+# Signal tests clock millions of samples. Keep arithmetic checks enabled.
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

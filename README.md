@@ -1,0 +1,90 @@
+# opn2
+
+[![CI](https://github.com/TusanHomichi/opn2/actions/workflows/ci.yml/badge.svg)](https://github.com/TusanHomichi/opn2/actions/workflows/ci.yml)
+
+A Rust library for the Yamaha YM2612 and YM3438 FM synthesizers. Write
+registers or bus ports, advance the chip, and read stereo samples. It
+models six four-operator channels, the channel 6 PCM input, timers, the LFO
+and SSG envelopes. The discrete YM2612 and linear YM3438 have distinct DACs.
+
+The library uses only the Rust standard library, forbids unsafe code and
+has an [MIT license](LICENSE). It runs without a ROM, audio device, external
+chip library or emulator frontend.
+
+## Hear it
+
+With Rust 1.88 or later, run the [two-operator example](examples/tone.rs).
+
+```sh
+git clone https://github.com/TusanHomichi/opn2.git
+cd opn2
+cargo run --release --example tone -- tone.wav
+```
+
+Open `tone.wav` in a player. You should hear a one-second stereo example
+with a sustained note and a short release. The example creates a new file
+and refuses to overwrite an existing one. Change the first operator's
+attenuation to hear how the modulator changes the timbre.
+
+## Use it in a Rust project
+
+```sh
+cargo add opn2 --git https://github.com/TusanHomichi/opn2
+```
+
+Cargo records the selected revision in your lockfile. Use `--rev <commit>`
+to request a specific revision.
+
+```rust
+use opn2::{ChipVariant, Opn2};
+
+let mut chip = Opn2::new(ChipVariant::Ym3438Cmos);
+chip.write_register(0, 0xB0, 7);    // independent operators
+chip.write_register(0, 0xB4, 0xC0); // pan channel 1 to both sides
+chip.write_register(0, 0x30, 1);    // S1 frequency multiplier
+chip.write_register(0, 0x50, 0x1F); // fast attack
+chip.write_register(0, 0xA4, 0x24); // high pitch byte first
+chip.write_register(0, 0xA0, 0x3B);
+chip.write_register(0, 0x28, 0x10); // key on S1
+
+let mut frames = [[0.0_f32; 2]; 512];
+chip.render_stereo_f32(48_000, &mut frames);
+assert!(frames.iter().any(|[left, right]| *left > 0.05 && left == right));
+```
+
+Keep the chip between buffers. The second call continues the note and the
+resampler at the same phase. For real-time use, build with optimizations.
+
+| If your host needs | Use |
+| --- | --- |
+| Register writes by bank (0 or 1) | `write_register(bank, register, value)` |
+| The four physical address and data ports | `write_port(port, value)` |
+| Native stereo DAC levels or 16-bit PCM | `clock_native_sample()` or `clock_sample_i16()` |
+| Interleaved stereo frames at a host rate | `render_stereo_f32(rate_hz, &mut frames)` |
+| A different master clock | `Opn2::new(variant).with_master_clock(hz)` |
+
+## Timing and fidelity
+
+Each native frame takes 144 master clocks. The default is the NTSC clock.
+A register write takes effect at a native sample boundary with a
+register-specific pipeline delay. Use native stepping to schedule writes
+precisely. The linear resampler holds two native samples of lookahead, so
+mixing direct and resampled calls on the same instance skips samples.
+
+The discrete DAC has a nonzero output at rest. Choose
+`ChipVariant::Ym3438Cmos` for a linear DAC with a zero baseline. The model
+omits within-sample bus timing, the busy flag, LSI test registers and
+console-specific analog filtering.
+
+This is an independent implementation derived from public documentation,
+published hardware research and black-box comparisons with Nuked OPN2.
+The public tests use synthetic register sequences. See the
+[chip notes](src/lib.rs) for sources, measurements and limits, or run
+`cargo doc --no-deps --open` for the API.
+
+## Contribute
+
+A small reproducer for a register or timing discrepancy is useful even
+without a proposed fix. See [Contributing](CONTRIBUTING.md) for the test
+commands and the details to include. This crate began in
+[PSIV](https://github.com/TusanHomichi/PSIV/tree/9525be996ea950ea45046e043e6be6e002129feb/rust/opn2).

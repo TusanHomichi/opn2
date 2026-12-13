@@ -4,6 +4,24 @@
 //! through its DAC instead. This crate models it one native sample at a time:
 //! 144 master clocks, about 53.27 kHz on an NTSC Mega Drive.
 //!
+//! # First sound
+//!
+//! This example uses channel 6's PCM input to play a steady level. The
+//! [tone example](https://github.com/TusanHomichi/opn2/blob/main/examples/tone.rs)
+//! programs two FM operators and writes a stereo WAV file.
+//!
+//! ```
+//! use opn2::{ChipVariant, Opn2};
+//!
+//! let mut chip = Opn2::new(ChipVariant::Ym3438Cmos);
+//! chip.write_register(1, 0xB6, 0xC0); // channel 6, both speakers
+//! chip.write_register(0, 0x2A, 0xC0); // unsigned PCM, midpoint 0x80
+//! chip.write_register(0, 0x2B, 0x80); // enable the DAC
+//! let mut frames = [[0.0; 2]; 128];
+//! chip.render_stereo_f32(48_000, &mut frames);
+//! assert_eq!(frames[127], [0.0625, 0.0625]);
+//! ```
+//!
 //! # Sources
 //!
 //! Every formula, table and bit width comes from public hardware
@@ -21,7 +39,8 @@
 //!   vibrato multiplier's inputs and width.
 //! - Mega Drive hardware notes: the clock dividers, the DAC registers and the
 //!   port layout.
-//! - Black-box measurement of a chip's output against register stimuli: the
+//! - Black-box tests applied synthetic register writes to the Nuked OPN2
+//!   reference emulator and compared its output samples. They measured
 //!   write latencies on every channel (see [Timing](#timing)), the envelope
 //!   update's order within a sample, its step patterns' phase and its
 //!   counter's overflow, the sustain level's equality test, the discrete
@@ -155,6 +174,11 @@
 //! [`Opn2::clock_native_sample`]).
 
 #![forbid(unsafe_code)]
+
+// Exercise the getting-started code in the README alongside the API examples.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
 
 mod channel;
 mod envelope;
