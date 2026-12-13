@@ -1,0 +1,520 @@
+//! One FM operator: its phase counter, its envelope, and the log-domain
+//! sine unit that turns the two into a signed 14-bit sample.
+//!
+//! The sine unit works in the log domain, as the manual's block diagram and
+//! Nemesis's die analysis describe:
+//!
+//! 1. The 10-bit phase splits into a sign (bit 9), a mirror bit (bit 8) and
+//!    an 8-bit quarter-wave index. The mirror bit reverses the index.
+//! 2. The log-sin ROM gives `-log2(sin)` in 1/256 octave steps. The total
+//!    attenuation, shifted up 2 (one attenuation step is 4/256 octave), is
+//!    added.
+//! 3. The exp ROM turns the sum's low 8 bits back into a 10-bit mantissa
+//!    with an implied 11th bit. Shifted up 2 and down by the sum's whole
+//!    octaves, it is the 13-bit magnitude, at most 8168.
+//! 4. The sign bit negates it, giving a value from -8168 to 8168.
+//!
+//! The phase the unit reads is the counter's top 10 bits plus a modulation
+//! input. The input is another operator's output, or the operator's own
+//! feedback, halved: a full-scale modulator moves the phase ±4 cycles.
+
+use crate::envelope::{Envelope, EnvelopeRegisters, KeyEdges, total_attenuation};
+use crate::key::KeyInput;
+use crate::phase::{self, Pitch};
+use crate::tables::ROMS;
+use crate::timing::Input;
+
+const PHASE_BITS_MASK: u32 = 0x3FF;
+const SIGN_BIT: u32 = 0x200;
+const MIRROR_BIT: u32 = 0x100;
+const IMPLIED_MANTISSA_BIT: u32 = 0x400;
+
+/// The sine unit: a 10-bit phase and a 10-bit attenuation to a signed
+/// sample in -8168..=8168.
+pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
+    let phase = phase & PHASE_BITS_MASK;
+    let mut index = phase & 0xFF;
+    if phase & MIRROR_BIT != 0 {
+        index ^= 0xFF;
+    }
+    let roms = &*ROMS;
+    let level = u32::from(roms.log_sin[index as usize]) + (u32::from(attenuation) << 2);
+    let mantissa = u32::from(roms.exp[((level & 0xFF) ^ 0xFF) as usize]) | IMPLIED_MANTISSA_BIT;
+    let magnitude = (mantissa << 2) >> (level >> 8);
+    let magnitude = i32::try_from(magnitude).expect("a 13-bit magnitude fits an i32");
+    if phase & SIGN_BIT == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+/// The registers an operator takes up as [`Input::Control`]: DT and the
+/// envelope's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ControlRegisters {
+    /// Detune, `$30` bits 6-4.
+    detune: u8,
+    pub(crate) envelope: EnvelopeRegisters,
+}
+
+/// The registers an operator takes up as [`Input::Scale`]: TL and MUL.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScaleRegisters {
+    /// Total level, `$40` bits 6-0.
+    pub(crate) total_level: u8,
+    /// Multiple, `$30` bits 3-0.
+    multiple: u8,
+}
+
+/// One operator's registers, `$30`..=`$90`, grouped by when the chip takes
+/// them up (see [`crate::timing`]). `$30` splits: DT is a control input,
+/// MUL a scale input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OperatorRegisters {
+    pub(crate) control: ControlRegisters,
+    pub(crate) scale: ScaleRegisters,
+}
+
+impl OperatorRegisters {
+    /// Applies a write to one of the per-operator register groups (`group`
+    /// is the register's top nibble).
+    fn write(&mut self, group: u8, value: u8) {
+        let envelope = &mut self.control.envelope;
+        match group {
+            0x3 => {
+                self.control.detune = (value >> 4) & 7;
+                self.scale.multiple = value & 15;
+            }
+            0x4 => self.scale.total_level = value & 0x7F,
+            0x5 => {
+                envelope.key_scale = value >> 6;
+                envelope.attack_rate = value & 31;
+            }
+            0x6 => {
+                envelope.am_enabled = value & 0x80 != 0;
+                envelope.decay_rate = value & 31;
+            }
+            0x7 => envelope.sustain_rate = value & 31,
+            0x8 => {
+                envelope.sustain_level = value >> 4;
+                envelope.release_rate = value & 15;
+            }
+            0x9 => envelope.ssg = value & 15,
+            _ => {}
+        }
+    }
+}
+
+/// One operator's registers and running state.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Operator {
+    /// The registers as last written.
+    pub(crate) written: OperatorRegisters,
+    /// The registers the operator computes with: each group of `written` as
+    /// of its last [`Operator::take_up`]. The channel decides when that is
+    /// (see [`crate::channel`]).
+    registers: OperatorRegisters,
+    pub(crate) envelope: Envelope,
+    /// AR as written at the end of the previous sample: what
+    /// [`Input::Attack`] takes up, a sample behind the other inputs.
+    attack_rate_line: u8,
+    /// The 20-bit phase counter.
+    phase: u32,
+    /// The key state the envelope last saw: `$28` or the CSM key. Edges
+    /// are taken against it.
+    keyed: bool,
+}
+
+impl Operator {
+    /// Applies a write to one of the per-operator register groups,
+    /// `$30`..=`$90` (`group` is the register's top nibble). The operator
+    /// computes with it from its next [`Operator::take_up`] of that group.
+    pub(crate) fn write(&mut self, group: u8, value: u8) {
+        self.written.write(group, value);
+    }
+
+    /// Starts computing with the registers of the inputs `taken` picks: as
+    /// last written, but AR as written a sample earlier.
+    pub(crate) fn take_up(&mut self, taken: impl Fn(Input) -> bool) {
+        if taken(Input::Control) {
+            let attack_rate = self.registers.control.envelope.attack_rate;
+            self.registers.control = self.written.control;
+            self.registers.control.envelope.attack_rate = attack_rate;
+        }
+        if taken(Input::Attack) {
+            self.registers.control.envelope.attack_rate = self.attack_rate_line;
+        }
+        if taken(Input::Scale) {
+            self.registers.scale = self.written.scale;
+        }
+    }
+
+    /// AR as written on the boundary now open, when a write there changed
+    /// it: what a `$28` written now carries to its key-ons.
+    pub(crate) fn attack_rate_written_on_boundary(&self) -> Option<u8> {
+        let written = self.written.control.envelope.attack_rate;
+        (written != self.attack_rate_line).then_some(written)
+    }
+
+    /// Ends a sample: every input takes up its registers, and AR as written
+    /// now starts on its way to the next sample's [`Input::Attack`].
+    pub(crate) fn end_sample(&mut self) {
+        self.take_up(|_| true);
+        self.attack_rate_line = self.written.control.envelope.attack_rate;
+    }
+
+    /// Starts computing with every register as last written, as long
+    /// after the writes as their latency allows.
+    #[cfg(test)]
+    pub(crate) fn take_up_all(&mut self) {
+        self.end_sample();
+        self.end_sample();
+    }
+
+    /// The per-sample envelope work, in hardware order: the SSG-EG step, the
+    /// envelope update when `eg_counter` says this sample is an envelope
+    /// tick, then the key edges arriving this sample. A key-off that arrives
+    /// on an update sample therefore waits for the next update, as
+    /// black-box measurement of key-off finds, and a key-on edge drops its
+    /// sample's update, as measurement of short re-keys finds, as does a
+    /// key-off reaching an attack (see [`crate::envelope`] and
+    /// [Timing](crate#timing)). A key-on starts with the AR its `$28`
+    /// carries, if any (see [`crate::timing`]). `extra_key` holds the key
+    /// on for this sample on top of `$28`; CSM uses it. A key-on edge
+    /// restarts the phase counter.
+    pub(crate) fn clock_envelope(
+        &mut self,
+        keys: KeyInput,
+        extra_key: bool,
+        key_code: u8,
+        eg_counter: Option<u16>,
+    ) {
+        let registers = self.registers.control.envelope;
+        if crate::ssg::step(&mut self.envelope, &registers, key_code) {
+            self.phase = 0;
+        }
+        let states = keys.edges.states().chain([keys.level]);
+        let states = states.map(|state| state || extra_key);
+        let edges = self.key_edges(states.clone());
+        self.envelope
+            .before_keys(&registers, key_code, eg_counter, edges);
+        if let Some(attack_rate) = keys.attack_rate.filter(|_| edges.on) {
+            self.registers.control.envelope.attack_rate = attack_rate;
+        }
+        for state in states {
+            self.set_key(state, key_code);
+        }
+        self.envelope.after_keys(&registers, eg_counter.is_some());
+    }
+
+    /// The edges the key states, applied in order, make.
+    fn key_edges(&self, states: impl Iterator<Item = bool>) -> KeyEdges {
+        let mut keyed = self.keyed;
+        let mut edges = KeyEdges::default();
+        for state in states {
+            edges.on |= state && !keyed;
+            edges.off |= !state && keyed;
+            keyed = state;
+        }
+        edges
+    }
+
+    /// Applies a key state, acting on an edge against the last one.
+    fn set_key(&mut self, key: bool, key_code: u8) {
+        let registers = &self.registers.control.envelope;
+        if key && !self.keyed {
+            self.envelope.key_on(registers, key_code);
+            self.phase = 0;
+        } else if !key && self.keyed {
+            self.envelope.key_off(registers);
+        }
+        self.keyed = key;
+    }
+
+    /// This sample's output for a modulation input (in sine-unit phase
+    /// steps, before halving) and the channel's AM attenuation.
+    pub(crate) fn output(&self, modulation: i32, am: u16) -> i32 {
+        let registers = &self.registers.control.envelope;
+        let envelope = self.envelope.output(registers);
+        let total_level = self.registers.scale.total_level;
+        let attenuation = total_attenuation(envelope, total_level, registers, am);
+        let phase = phase::phase_output(self.phase).wrapping_add_signed(modulation >> 1);
+        sine_unit(phase, attenuation)
+    }
+
+    /// Advances the phase counter by one native sample.
+    pub(crate) fn advance(&mut self, pitch: Pitch, vibrato: i32) {
+        let registers = &self.registers;
+        let (detune, multiple) = (registers.control.detune, registers.scale.multiple);
+        let increment = phase::increment(pitch, vibrato, detune, multiple);
+        self.phase = phase::advance(self.phase, increment);
+    }
+
+    /// The 20-bit phase counter, for tests.
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> u32 {
+        self.phase
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn full_level_sine_peaks_at_8168_and_is_odd() {
+        let samples: Vec<i32> = (0..1024).map(|phase| sine_unit(phase, 0)).collect();
+        assert_eq!(samples.iter().max(), Some(&8168));
+        assert_eq!(samples.iter().min(), Some(&-8168));
+        for phase in 0..512 {
+            assert_eq!(samples[phase], -samples[phase + 512], "phase {phase}");
+            assert!(samples[phase] > 0);
+        }
+        for phase in 0..256 {
+            assert_eq!(samples[phase], samples[511 - phase], "phase {phase}");
+        }
+    }
+
+    #[test]
+    fn sine_unit_tracks_a_true_sine() {
+        for phase in 0..1024u32 {
+            let ideal = 8192.0 * ((f64::from(phase) + 0.5) * PI / 512.0).sin();
+            let error = (f64::from(sine_unit(phase, 0)) - ideal).abs();
+            assert!(error < 8192.0 * 0.006, "phase {phase}: error {error}");
+        }
+    }
+
+    #[test]
+    fn each_attenuation_step_is_three_32nds_of_a_decibel() {
+        // Each step is 4/256 octave, so 64 steps halve the output exactly:
+        // the mantissa is unchanged and the shift grows by one.
+        for phase in [0x40, 0x80, 0xFF] {
+            for attenuation in [0, 0x80, 0x100] {
+                let loud = sine_unit(phase, attenuation);
+                let quiet = sine_unit(phase, attenuation + 0x40);
+                assert_eq!(loud >> 1, quiet);
+            }
+        }
+    }
+
+    #[test]
+    fn full_attenuation_is_silent() {
+        for phase in 0..1024 {
+            assert_eq!(sine_unit(phase, 0x3FF), 0);
+        }
+    }
+
+    #[test]
+    fn key_on_restarts_the_phase_and_key_off_releases() {
+        let mut operator = Operator::default();
+        operator.write(0x3, 0x01);
+        operator.write(0x5, 0x1F);
+        operator.take_up_all();
+        let pitch = Pitch {
+            fnum: 0x400,
+            block: 4,
+        };
+        let key_code = pitch.key_code();
+        operator.clock_envelope(KeyInput::held(true), false, key_code, None);
+        for _ in 0..10 {
+            operator.advance(pitch, 0);
+        }
+        assert_ne!(operator.phase(), 0);
+        operator.clock_envelope(KeyInput::held(true), false, key_code, None);
+        assert_ne!(operator.phase(), 0, "a held key is not a new edge");
+        operator.clock_envelope(KeyInput::held(false), false, key_code, None);
+        assert_eq!(operator.envelope.phase, crate::envelope::Phase::Release);
+        operator.clock_envelope(KeyInput::held(true), false, key_code, None);
+        assert_eq!(operator.phase(), 0);
+        assert_eq!(operator.envelope.attenuation, 0, "AR 31 attacks at once");
+    }
+
+    #[test]
+    fn an_off_on_pair_in_one_sample_retriggers() {
+        use crate::envelope::Phase;
+        use crate::key::Edges;
+        // AR 20 keeps the attack from jumping to 0, so the level the key-off
+        // leaves shows. SSG-EG with ATT starts the output inverted.
+        let mut operator = Operator::default();
+        operator.write(0x3, 0x01);
+        operator.write(0x5, 20);
+        operator.write(0x9, 0x0C);
+        operator.take_up_all();
+        operator.clock_envelope(KeyInput::held(true), false, 0, None);
+        operator.envelope.phase = Phase::Decay;
+        operator.envelope.attenuation = 0x80;
+        operator.advance(
+            Pitch {
+                fnum: 0x400,
+                block: 4,
+            },
+            0,
+        );
+        let heard = operator
+            .envelope
+            .output(&operator.registers.control.envelope);
+        assert_eq!(heard, 0x180);
+        let retrigger = KeyInput::edges(Edges::Pair(false), true);
+        operator.clock_envelope(retrigger, false, 0, None);
+        assert_eq!(operator.phase(), 0, "the key-on restarts the phase");
+        assert_eq!(operator.envelope.phase, Phase::Attack);
+        assert_eq!(
+            operator.envelope.attenuation, heard,
+            "the key-off first converted the inverted output"
+        );
+    }
+
+    #[test]
+    fn a_csm_key_holds_through_register_edges() {
+        let mut operator = Operator::default();
+        operator.write(0x5, 0x1F);
+        operator.take_up_all();
+        operator.clock_envelope(KeyInput::held(true), false, 0, None);
+        operator.advance(
+            Pitch {
+                fnum: 0x400,
+                block: 4,
+            },
+            0,
+        );
+        let pair = KeyInput::edges(crate::key::Edges::Pair(false), true);
+        operator.clock_envelope(pair, true, 0, None);
+        assert_ne!(operator.phase(), 0, "keyed throughout: no new edge");
+        operator.clock_envelope(KeyInput::held(false), true, 0, None);
+        assert_ne!(
+            operator.envelope.phase,
+            crate::envelope::Phase::Release,
+            "the CSM key holds the note"
+        );
+        operator.clock_envelope(KeyInput::held(false), false, 0, None);
+        assert_eq!(operator.envelope.phase, crate::envelope::Phase::Release);
+    }
+
+    #[test]
+    fn writes_wait_until_the_operator_takes_them_up() {
+        let mut operator = Operator::default();
+        operator.write(0x5, 0x1F);
+        operator.write(0x4, 0x10);
+        operator.clock_envelope(KeyInput::held(true), false, 0, None);
+        assert_eq!(operator.envelope.attenuation, 0x3FF, "AR 0 until taken up");
+        assert_eq!(operator.output(0x200, 0), 0);
+        operator.take_up_all();
+        operator.clock_envelope(KeyInput::held(false), false, 0, None);
+        operator.clock_envelope(KeyInput::held(true), false, 0, None);
+        assert_eq!(operator.envelope.attenuation, 0, "AR 31 attacks at once");
+        assert_eq!(operator.output(0x200, 0), sine_unit(0x100, 0x80));
+    }
+
+    #[test]
+    fn an_edge_on_an_update_sample_waits_for_the_next_update() {
+        // RR 15 releases 8 steps an update. A key-off arriving with an
+        // update is applied after it, so the release starts on the next.
+        let mut operator = Operator::default();
+        operator.write(0x5, 0x1F);
+        operator.write(0x8, 0x0F);
+        operator.take_up_all();
+        operator.clock_envelope(KeyInput::held(true), false, 0, None);
+        assert_eq!(operator.envelope.attenuation, 0);
+        let key_off = KeyInput::edges(crate::key::Edges::One(false), false);
+        operator.clock_envelope(key_off, false, 0, Some(0));
+        assert_eq!(operator.envelope.phase, crate::envelope::Phase::Release);
+        assert_eq!(operator.envelope.attenuation, 0, "the update came first");
+        operator.clock_envelope(KeyInput::held(false), false, 0, Some(1));
+        assert_eq!(operator.envelope.attenuation, 8);
+    }
+
+    #[test]
+    fn a_key_off_on_an_update_sample_drops_an_attacks_step_but_not_a_decays() {
+        // AR 24 and D1R 24 at key code 0, rates 48: a step every update.
+        // RR 0 releases too slowly to step here.
+        use crate::envelope::Phase;
+        let key_off = KeyInput::edges(crate::key::Edges::One(false), false);
+        let run = |phase, keys, counter| {
+            let mut operator = Operator::default();
+            operator.write(0x5, 24);
+            operator.write(0x6, 24);
+            operator.write(0x8, 0xF0);
+            operator.take_up_all();
+            operator.clock_envelope(KeyInput::held(true), false, 0, None);
+            operator.envelope.phase = phase;
+            operator.envelope.attenuation = 0x200;
+            operator.clock_envelope(keys, false, 0, counter);
+            (operator.envelope.phase, operator.envelope.attenuation)
+        };
+        let held = KeyInput::held(true);
+        assert_eq!(
+            run(Phase::Attack, held, Some(1)),
+            (Phase::Attack, 0x200 - 33)
+        );
+        assert_eq!(
+            run(Phase::Attack, key_off, Some(1)),
+            (Phase::Release, 0x200)
+        );
+        assert_eq!(run(Phase::Attack, key_off, None), (Phase::Release, 0x200));
+        assert_eq!(run(Phase::Decay, held, Some(1)), (Phase::Decay, 0x201));
+        assert_eq!(run(Phase::Decay, key_off, Some(1)), (Phase::Release, 0x201));
+        assert_eq!(
+            run(Phase::Sustain, key_off, Some(1)),
+            (Phase::Release, 0x200)
+        );
+        assert_eq!(run(Phase::Decay, key_off, None), (Phase::Release, 0x200));
+    }
+
+    #[test]
+    fn an_ar_31_note_turns_to_decay_after_its_key_on_or_with_its_update() {
+        // D1R 31 decays 8 steps an update, SL 15 keeps it decaying, and
+        // updates come every third sample. A key-on between updates turns
+        // to decay on the next sample. A key-on on an update sample drops
+        // that update but turns at once, after its edge.
+        use crate::envelope::Phase;
+        let key_on = KeyInput::edges(crate::key::Edges::One(true), true);
+        let held = KeyInput::held(true);
+        let run = |samples: [(KeyInput, Option<u16>); 4]| {
+            let mut operator = Operator::default();
+            operator.write(0x5, 0x1F);
+            operator.write(0x6, 0x1F);
+            operator.write(0x8, 0xF0);
+            operator.take_up_all();
+            samples.map(|(keys, counter)| {
+                operator.clock_envelope(keys, false, 0, counter);
+                (operator.envelope.phase, operator.envelope.attenuation)
+            })
+        };
+        assert_eq!(
+            run([(key_on, None), (held, None), (held, Some(1)), (held, None)]),
+            [
+                (Phase::Attack, 0),
+                (Phase::Decay, 0),
+                (Phase::Decay, 8),
+                (Phase::Decay, 8)
+            ]
+        );
+        assert_eq!(
+            run([
+                (key_on, Some(0)),
+                (held, None),
+                (held, None),
+                (held, Some(1))
+            ]),
+            [
+                (Phase::Decay, 0),
+                (Phase::Decay, 0),
+                (Phase::Decay, 0),
+                (Phase::Decay, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn modulation_is_halved_into_phase_steps() {
+        let mut operator = Operator::default();
+        operator.write(0x5, 0x1F);
+        operator.take_up_all();
+        operator.clock_envelope(KeyInput::held(true), false, 0, None);
+        assert_eq!(operator.output(0, 0), sine_unit(0, 0));
+        assert_eq!(operator.output(0x200, 0), sine_unit(0x100, 0));
+        assert_eq!(operator.output(-2, 0), sine_unit(0x3FF, 0));
+    }
+}

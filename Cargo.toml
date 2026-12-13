@@ -1,0 +1,20 @@
+[package]
+name = "opn2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/TusanHomichi/opn2"
+description = "A dependency-free Rust emulator of the Yamaha YM2612 and YM3438 FM synthesizers"
+keywords = ["opn2", "ym2612", "ym3438", "fm", "synthesizer"]
+categories = ["multimedia::audio", "emulators"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

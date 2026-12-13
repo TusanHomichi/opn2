@@ -1,0 +1,114 @@
+//! `render_stereo_f32`: chunk-independent output, exact pass-through at the
+//! native rate, and pitch preserved at host rates.
+
+mod common;
+
+use common::{crossing_frequency, expected_frequency, program_voice, sine, sine_operators};
+use opn2::{ChipVariant, MASTER_CLOCKS_PER_SAMPLE, Opn2};
+
+fn rendered(chip: &mut Opn2, rate: u32, chunks: &[usize]) -> Vec<[f32; 2]> {
+    let mut out = Vec::new();
+    for &chunk in chunks {
+        let mut buffer = vec![[0.0; 2]; chunk];
+        chip.render_stereo_f32(rate, &mut buffer);
+        out.extend(buffer);
+    }
+    out
+}
+
+#[test]
+fn chunk_boundaries_change_nothing() {
+    for rate in [44_100, 48_000, 32_000, 96_000, 22_050] {
+        let whole = rendered(&mut sine(4, 0x2B3, 3), rate, &[20_000]);
+        let sizes = [
+            1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181,
+        ];
+        let mut chunks: Vec<usize> = sizes.to_vec();
+        chunks.push(20_000 - sizes.iter().sum::<usize>());
+        let pieces = rendered(&mut sine(4, 0x2B3, 3), rate, &chunks);
+        assert_eq!(pieces, whole, "{rate} Hz");
+    }
+}
+
+#[test]
+fn the_native_rate_passes_samples_through_exactly() {
+    // A master clock of 144 × 48000 puts the native rate at 48000 Hz.
+    let master = MASTER_CLOCKS_PER_SAMPLE * 48_000;
+    let mut resampled = sine(4, 640, 1).with_master_clock(master);
+    let mut native = resampled.clone();
+    let out = rendered(&mut resampled, 48_000, &[5000]);
+    for frame in out {
+        let expected = native
+            .clock_native_sample()
+            .map(|side| side as f32 / 2048.0);
+        assert_eq!(frame, expected);
+    }
+}
+
+#[test]
+fn f32_output_is_i16_output_over_32768() {
+    let master = MASTER_CLOCKS_PER_SAMPLE * 48_000;
+    let mut resampled = sine(4, 640, 1).with_master_clock(master);
+    let mut wide = resampled.clone();
+    for frame in rendered(&mut resampled, 48_000, &[3000]) {
+        let expected = wide
+            .clock_sample_i16()
+            .map(|side| f32::from(side) / 32768.0);
+        assert_eq!(frame, expected);
+    }
+}
+
+#[test]
+fn host_rates_keep_the_pitch() {
+    let expected = expected_frequency(4, 0x2B3, 3);
+    for rate in [44_100, 48_000, 32_000, 96_000] {
+        let out = rendered(&mut sine(4, 0x2B3, 3), rate, &[rate as usize]);
+        let left: Vec<f64> = out.iter().map(|frame| f64::from(frame[0])).collect();
+        let measured = crossing_frequency(&left, f64::from(rate));
+        assert!(
+            (measured / expected - 1.0).abs() < 0.0005,
+            "{rate} Hz: {measured:.3} vs {expected:.3}"
+        );
+    }
+}
+
+#[test]
+fn a_rate_change_continues_from_the_same_point() {
+    let mut chip = sine(4, 0x2B3, 3);
+    rendered(&mut chip, 44_100, &[1234]);
+    let out = rendered(&mut chip, 48_000, &[48_000]);
+    let left: Vec<f64> = out.iter().map(|frame| f64::from(frame[0])).collect();
+    let measured = crossing_frequency(&left, 48_000.0);
+    let expected = expected_frequency(4, 0x2B3, 3);
+    assert!(
+        (measured / expected - 1.0).abs() < 0.0005,
+        "{measured:.3} vs {expected:.3}"
+    );
+}
+
+#[test]
+fn reset_restarts_the_resampler() {
+    let mut chip = sine(4, 0x2B3, 3);
+    let first = rendered(&mut chip, 44_100, &[777]);
+    chip.reset();
+    assert!(
+        rendered(&mut chip, 44_100, &[100])
+            .iter()
+            .all(|frame| *frame == [0.0, 0.0])
+    );
+    chip.reset();
+    program_voice(&mut chip, 7, 0, sine_operators(3), 4, 0x2B3);
+    assert_eq!(rendered(&mut chip, 44_100, &[777]), first);
+}
+
+#[test]
+#[should_panic(expected = "must be positive")]
+fn a_zero_output_rate_is_rejected() {
+    sine(4, 640, 1).render_stereo_f32(0, &mut [[0.0; 2]; 4]);
+}
+
+#[test]
+#[should_panic(expected = "must be positive")]
+fn a_zero_master_clock_is_rejected() {
+    let _ = Opn2::new(ChipVariant::Ym3438Cmos).with_master_clock(0);
+}

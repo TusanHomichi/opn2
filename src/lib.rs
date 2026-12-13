@@ -1,0 +1,550 @@
+//! A clean-room model of the Yamaha YM2612 and YM3438 (OPN2) FM synthesizer.
+//!
+//! The chip has six 4-operator FM channels. Channel 6 can play 8-bit PCM
+//! through its DAC instead. This crate models it one native sample at a time:
+//! 144 master clocks, about 53.27 kHz on an NTSC Mega Drive.
+//!
+//! # Sources
+//!
+//! Every formula, table and bit width comes from public hardware
+//! documentation or black-box measurement:
+//!
+//! - The YM2608 (OPNA) Application Manual, whose FM section the YM2612
+//!   shares: register map, algorithms, feedback depths, detune and key-code
+//!   tables, LFO rates and depths, timer periods, SSG-EG shapes.
+//! - Nemesis's YM2612 hardware notes from tests on real chips and die
+//!   analysis (SpritesMind forum, 2008-2009): the log-sin and exp ROM
+//!   arithmetic, the phase generator's widths and order, the envelope
+//!   counter and its 3-sample divider, SSG-EG internals, the register
+//!   latches and the output clipping.
+//! - Sauraen's YM2612 die-shot reading (same forum thread, 2017): the
+//!   vibrato multiplier's inputs and width.
+//! - Mega Drive hardware notes: the clock dividers, the DAC registers and the
+//!   port layout.
+//! - Black-box measurement of a chip's output against register stimuli: the
+//!   write latencies on every channel (see [Timing](#timing)), the envelope
+//!   update's order within a sample, its step patterns' phase and its
+//!   counter's overflow, the sustain level's equality test, the discrete
+//!   DAC ladder's step sizes, and the 9-bit cut and clipping order of the
+//!   carriers' sum.
+//!
+//! Where none of these settles a detail, the model's choice is named where
+//! it is made, such as the vibrato steps between zero and full depth. Each
+//! module names the facts it takes from which source. No emulator source
+//! code was consulted.
+//!
+//! # Output
+//!
+//! [`Opn2::clock_native_sample`] returns `[left, right]` as the sum of
+//! the six channels' 9-bit DAC levels. The range is ±1554.
+//! [`Opn2::clock_sample_i16`] scales that by 16, and
+//! [`Opn2::render_stereo_f32`] by 1/2048, so `i16 = f32 × 32768`.
+//!
+//! The two [`ChipVariant`]s differ only in the DAC:
+//!
+//! - The discrete YM2612 outputs each channel through a 9-bit
+//!   sign-magnitude ladder that adds a fixed step on the side of zero the
+//!   level is on: a signed level `L` sounds as `L + 4` when `L >= 0` and
+//!   `L - 3` when `L < 0`. That leaves a 7-step gap between -1 and 0, the
+//!   well-known crossover distortion, and a silent chip outputs `+4` per
+//!   channel, `+24` in all. A side whose pan bit is clear still carries the
+//!   ladder's sign rail, `+4` or `-4` by the sign of `L`. The public
+//!   hardware notes describe this distortion, with scope captures, but give
+//!   no levels. These step sizes come from black-box measurement: a single
+//!   full-scale sine panned away leaks at ±4 steps, -47.9 dBFS.
+//! - The CMOS YM3438's output is linear: `L` on a panned side and 0 on a
+//!   muted one.
+//!
+//! # Timing
+//!
+//! The model runs a native sample at a time, and every register write lands
+//! between two samples: on a sample boundary, position 0 of the 24 operator
+//! slots. Black-box measurement timed writes at that position, on all six
+//! channels and every operator, to the first native sample they change, and
+//! the model keeps those latencies. On channel 1:
+//!
+//! | write | S1 | S2 | S3 | S4 | path |
+//! |---|---|---|---|---|---|
+//! | pan `$B4` | 0 | 0 | 0 | 0 | the output stage, past the FM latch |
+//! | TL `$40` | 2 | 2 | 2 | 1 | the operator computation, then the FM output latch |
+//! | MUL `$30`, or `$A4` and `$A0` together | 3 | 3 | 3 | 2 | the phase step at the end of the sample, then the latch |
+//! | `$A4`, then `$A0` a sample later | 4 | 3 | 4 | 3 | the same from `$A4`, for a lone `$A0` |
+//! | FB `$B0` | 2 | - | - | - | S1's one-sample delay, then the latch |
+//! | key-on `$28` | 5 | 4 | 4 | 4 | the key path, phase 0, then the latch |
+//! | key-off `$28` at RR 15 | 5, 7, 6 | 5, 4, 6 | 5, 4, 6 | 5, 4, 6 | the key path, the next envelope update, the latch |
+//!
+//! Channel 6's DAC level, `$2A` and `$2B`, is heard at once, and its pan bits
+//! as channel 6's FM pan bits are, a sample later.
+//!
+//! The slot each operator computes in decides which inputs it takes up a
+//! sample late (see the `timing` module): S1 every one, S4 none, and S2 and
+//! S3 TL, MUL, the algorithm's choice of their modulators and the F-number
+//! on some channels, the F-number on more of
+//! them when its `$A0` lands right behind its `$A4`. AR comes a sample later
+//! still, on every slot: its slot rule is TL's, from the value written a
+//! sample before. So a key-on reaching the envelope on the sample AR is
+//! written still finds the old AR, on every channel and slot, unless the AR
+//! was written right before the key-on's own `$28`, on its boundary: that
+//! `$28` carries it to every slot's key-on. On S1 and S4, against
+//! channel 1, channel 2 hears every write a sample later. Channels 3 and 5
+//! hear a key-on a sample sooner and every other write the same. Channel 4
+//! hears a key-on the same, pan the same, and TL, MUL, the F-number, FB and
+//! envelope steps a sample later. Channel 6 is channel 4 with pan a sample
+//! later too. The `timing` module gives the three numbers per channel and
+//! the slot rule that produce all of this.
+//!
+//! Envelope steps land on updates, every third sample: samples 2, 5, 8 and
+//! on, counted from reset. Within a sample the update comes before the key
+//! edges arriving that sample, and the envelope's turns from attack to decay
+//! and from decay to sustain come after them on an update sample (see the
+//! `envelope` module for the turns between updates). The key-off row was measured
+//! with writes before samples 4000, 4001 and 4002 from reset, one sample past
+//! a multiple of 3 and the two after, and its three latencies on S2-S4 fix
+//! both the cycle's place after reset and that order: no other place or
+//! order gives all three. The same cycle and order give every other key-off
+//! measured, on S1 and on the other channels' types, and the slow rates'
+//! first steps fall on the measured updates of the global counter: D1R 16
+//! heard 11, 10 and 9 samples after those three writes, D1R 13 83, 82 and 81,
+//! RR 7 11, 10 and 9, and RR 3 227, 226 and 225. After an AR 31 key-on, the
+//! envelope turns to decay on the next sample, or at once on an update
+//! sample, so the first decay step comes with the first update at least two
+//! samples after the key-on reaches the envelope. The counter's overflow,
+//! which skips 0, brings every slow step 3 samples sooner each 12,285
+//! samples from the first, 12,288 samples after reset (see the `tables`
+//! module). At D1R 24 on key code 16 that step is heard 6, 7 and 7 samples
+//! after a key-on written before those three samples, which also fixes the
+//! phase of the fast rates' step patterns (see the `tables` module). An
+//! AR 20 key-on's attack likewise starts at the first update after the key
+//! edge, and is first heard 66, 66 and 67 samples after the same three
+//! writes at F-number 0x430.
+//!
+//! More measurements settle the rest of that order. The turns chain on an
+//! update: an AR 30 or 31 key-on at SL 0 holds full level at every D1R,
+//! written at each of the three places, so the attack turns to decay and on
+//! to sustain before any decay step. The turn to sustain waits for an
+//! update and takes its place, so such a note's first D2R step comes with
+//! the second update from the key edge, counting one on the edge's own
+//! sample: at D2R 28 or 31 on channel 1's S4, it is heard 7, 6 and 8
+//! samples after key-ons written before samples 200, 201 and 202, and on
+//! channel 4's S2 and channel 6's S3 8, 7 and 6. And a key-on edge takes the place
+//! of its sample's update: an RR 15 note keyed off, then on again at AR 0
+//! 2, 3, 4, 5, 8 or 12 samples later, so that the new attack stands still,
+//! keeps exactly the release steps of the updates strictly between the two
+//! edges. That holds on S1 and S4 of channel 1, S2 of channel 4 and S3 of
+//! channel 6, at all three places. A key-off edge reaching an attack drops
+//! its sample's update too, while one reaching a decay or sustain keeps it
+//! (see the `envelope` module).
+//!
+//! The slot rule is the skew of a write landing on a sample boundary. On the
+//! chip a write can also land mid-sample, at any of the 24 slots, and the
+//! operators computed before that slot miss it until the next sample. The
+//! model takes every write on a boundary, so that skew is not modeled. Nor
+//! is a second write on one boundary landing behind the first, except the
+//! measured `$A0` behind its `$A4` and `$28` behind an AR.
+//!
+//! # Not modeled
+//!
+//! - The status busy flag (bit 7), which reads 0.
+//! - Writes landing within a sample rather than on its boundary (above),
+//!   and the LSI test registers (`$21`, `$2C`).
+//! - The analog output filter of any particular console.
+//!
+//! The model choices public documentation leaves open are listed where they
+//! are made. The main ones are the pipeline delays between operators (see
+//! the `channel` module) and the order of events within a sample (see
+//! [`Opn2::clock_native_sample`]).
+
+#![forbid(unsafe_code)]
+
+mod channel;
+mod envelope;
+mod key;
+mod lfo;
+mod operator;
+mod phase;
+mod registers;
+mod resample;
+mod ssg;
+mod tables;
+mod timer;
+mod timing;
+
+use channel::Channel;
+use lfo::Lfo;
+use registers::SpecialPitches;
+use resample::Resampler;
+use tables::next_eg_counter;
+use timer::Timers;
+
+/// The NTSC Mega Drive's FM clock: 53.693175 MHz divided by 7.
+pub const NTSC_MASTER_CLOCK_HZ: u32 = 7_670_454;
+
+/// The PAL Mega Drive's FM clock: 53.203424 MHz divided by 7.
+pub const PAL_MASTER_CLOCK_HZ: u32 = 7_600_489;
+
+/// Master clocks per native sample: 24 operator slots of 6 clocks each.
+pub const MASTER_CLOCKS_PER_SAMPLE: u32 = 144;
+
+const CHANNELS: usize = 6;
+/// Channel 3, the one with special and CSM modes.
+const CHANNEL_3: usize = 2;
+/// Channel 6, the one the DAC replaces.
+const CHANNEL_6: usize = 5;
+/// `$27` bits 7-6 value that enables CSM (with special mode).
+const MODE_CSM: u8 = 0b10;
+/// Native samples per envelope update.
+const EG_DIVIDER: u8 = 3;
+/// Native samples from reset to the first envelope update, so the updates
+/// fall on samples 2, 5, 8 and on, counted from 0. No source consulted fixes
+/// this phase. Black-box measurement does, through the key-off latencies
+/// (see [Timing](crate#timing)).
+const EG_RESET_DIVIDER: u8 = 2;
+/// The DAC's 8-bit sample fills the top 8 bits of channel 6's 9-bit level.
+const DAC_LEVEL_SHIFT: u32 = 1;
+/// The `$2A` value at the DAC's level 0: the sample is offset binary. It is
+/// also `$2A`'s power-on value: measured, enabling the DAC before any `$2A`
+/// write adds nothing, as `$2A = 0x80` does.
+const DAC_MIDPOINT: u8 = 0x80;
+/// The native-to-i16 scale: ±1554 to ±24864.
+const I16_SCALE: i32 = 16;
+/// The discrete ladder's step on the non-negative side of zero.
+const LADDER_POSITIVE_STEP: i32 = 4;
+/// The discrete ladder's step on the negative side of zero.
+const LADDER_NEGATIVE_STEP: i32 = 3;
+/// The discrete ladder's sign rail on a side whose pan bit is clear.
+const LADDER_MUTED_RAIL: i32 = 4;
+
+/// Which OPN2 the model's DAC follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChipVariant {
+    /// The original YM2612, with its discrete 9-bit DAC ladder and its
+    /// crossover step at zero.
+    Ym2612Discrete,
+    /// The YM3438 (and the ASIC versions of it), with a linear 9-bit DAC.
+    Ym3438Cmos,
+}
+
+impl ChipVariant {
+    /// The DAC output for a channel's signed 9-bit level on one side,
+    /// `panned` when that side's pan bit is set.
+    fn dac_output(self, level: i32, panned: bool) -> i32 {
+        let non_negative = level >= 0;
+        match (self, panned) {
+            (ChipVariant::Ym3438Cmos, true) => level,
+            (ChipVariant::Ym3438Cmos, false) => 0,
+            (ChipVariant::Ym2612Discrete, true) if non_negative => level + LADDER_POSITIVE_STEP,
+            (ChipVariant::Ym2612Discrete, true) => level - LADDER_NEGATIVE_STEP,
+            (ChipVariant::Ym2612Discrete, false) if non_negative => LADDER_MUTED_RAIL,
+            (ChipVariant::Ym2612Discrete, false) => -LADDER_MUTED_RAIL,
+        }
+    }
+}
+
+/// The chip's address latch: the bank and register the next data write
+/// goes to.
+#[derive(Clone, Copy, Debug, Default)]
+struct Address {
+    bank: u8,
+    register: u8,
+}
+
+/// One YM2612 or YM3438.
+#[derive(Clone, Debug)]
+pub struct Opn2 {
+    variant: ChipVariant,
+    master_clock_hz: u32,
+    channels: [Channel; CHANNELS],
+    special: SpecialPitches,
+    /// `$27` bits 7-6.
+    channel3_mode: u8,
+    lfo: Lfo,
+    timers: Timers,
+    dac_enabled: bool,
+    dac_sample: u8,
+    address: Address,
+    /// Native samples until the next envelope update.
+    eg_divider: u8,
+    /// The 12-bit envelope update counter, which skips 0 on overflow.
+    eg_counter: u16,
+    resampler: Resampler,
+}
+
+impl Opn2 {
+    /// A chip at the NTSC clock in its power-on state.
+    pub fn new(variant: ChipVariant) -> Self {
+        Self::power_on(variant, NTSC_MASTER_CLOCK_HZ)
+    }
+
+    /// The same chip driven by a different master clock, in hertz. This
+    /// changes [`Opn2::native_sample_rate_hz`] and restarts the resampler.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `master_clock_hz` is 0.
+    #[must_use]
+    pub fn with_master_clock(mut self, master_clock_hz: u32) -> Self {
+        assert!(master_clock_hz > 0, "the master clock must be positive");
+        self.master_clock_hz = master_clock_hz;
+        self.resampler = Resampler::default();
+        self
+    }
+
+    fn power_on(variant: ChipVariant, master_clock_hz: u32) -> Self {
+        Opn2 {
+            variant,
+            master_clock_hz,
+            channels: std::array::from_fn(Channel::new),
+            special: SpecialPitches::default(),
+            channel3_mode: 0,
+            lfo: Lfo::default(),
+            timers: Timers::default(),
+            dac_enabled: false,
+            dac_sample: DAC_MIDPOINT,
+            address: Address::default(),
+            eg_divider: EG_RESET_DIVIDER,
+            eg_counter: 0,
+            resampler: Resampler::default(),
+        }
+    }
+
+    /// Returns the chip to its power-on state: every register, envelope,
+    /// phase, timer and the resampler. The variant and clock stay.
+    pub fn reset(&mut self) {
+        *self = Self::power_on(self.variant, self.master_clock_hz);
+    }
+
+    /// The DAC variant.
+    pub fn variant(&self) -> ChipVariant {
+        self.variant
+    }
+
+    /// The master clock in hertz.
+    pub fn master_clock_hz(&self) -> u32 {
+        self.master_clock_hz
+    }
+
+    /// The native sample rate: the master clock over 144.
+    pub fn native_sample_rate_hz(&self) -> f64 {
+        f64::from(self.master_clock_hz) / f64::from(MASTER_CLOCKS_PER_SAMPLE)
+    }
+
+    /// A write through the chip's four bus ports. Port 0 latches a bank 0
+    /// register address and port 2 a bank 1 address. Ports 1 and 3 both
+    /// write data to whichever bank and register the latch holds, as
+    /// Nemesis's notes found. The chip decodes only address lines A1-A0, so
+    /// `port` is taken modulo 4.
+    pub fn write_port(&mut self, port: u8, value: u8) {
+        match port & 3 {
+            0 => {
+                self.address = Address {
+                    bank: 0,
+                    register: value,
+                }
+            }
+            2 => {
+                self.address = Address {
+                    bank: 1,
+                    register: value,
+                }
+            }
+            _ => self.apply_register(self.address.bank, self.address.register, value),
+        }
+    }
+
+    /// Writes `value` to register `reg` of bank `port` (0 or 1). This is the
+    /// same as an address write and a data write through
+    /// [`Opn2::write_port`], so it leaves the address latch pointing at
+    /// `reg`. Any other `port` names no bank, and the write is ignored.
+    pub fn write_register(&mut self, port: u8, reg: u8, value: u8) {
+        if port > 1 {
+            return;
+        }
+        self.write_port(port * 2, reg);
+        self.write_port(port * 2 + 1, value);
+    }
+
+    /// The status byte: bit 0 is timer A's flag and bit 1 timer B's. The
+    /// busy flag (bit 7) is not modeled.
+    pub fn read_status(&self) -> u8 {
+        self.timers.status()
+    }
+
+    /// Runs one native sample (144 master clocks) and returns its
+    /// `[left, right]` output, each the sum of the six channels' 9-bit DAC
+    /// levels.
+    ///
+    /// Within a sample: the timers count, and a timer A overflow in CSM mode
+    /// keys channel 3 on for this sample alone. The LFO output is read and
+    /// then the LFO counts. Every third sample, starting with the third, is
+    /// an envelope update. Each channel then runs SSG-EG and the envelope
+    /// update, turns each envelope's phase if its level calls for it, takes
+    /// the key edges arriving from `$28`, computes its operators into its
+    /// output latch, and advances their phase counters.
+    /// The output is each channel's latched level through the pan bits and
+    /// any delay the channel has after the pan stage, then the DAC ladder.
+    /// The DAC's level replaces channel 6's past that delay, so its pan bits
+    /// still take it.
+    pub fn clock_native_sample(&mut self) -> [i32; 2] {
+        let timer_a_overflow = self.timers.clock();
+        let csm_key = timer_a_overflow && self.channel3_mode == MODE_CSM;
+        let lfo = self.lfo.output();
+        self.lfo.clock();
+        let eg_counter = (self.eg_divider == 0).then_some(self.eg_counter);
+        if eg_counter.is_some() {
+            self.eg_counter = next_eg_counter(self.eg_counter);
+            self.eg_divider = EG_DIVIDER - 1;
+        } else {
+            self.eg_divider -= 1;
+        }
+
+        let mut output = [0; 2];
+        for index in 0..CHANNELS {
+            let pitch = self.channels[index].pitch;
+            let pitches = if index == CHANNEL_3 && self.channel3_mode != 0 {
+                self.special.with_channel_pitch(pitch)
+            } else {
+                [pitch; channel::OPERATORS]
+            };
+            let extra_key = csm_key && index == CHANNEL_3;
+            let channel = &mut self.channels[index];
+            let mut panned = channel.clock(pitches, lfo, eg_counter, extra_key);
+            if index == CHANNEL_6 && self.dac_enabled {
+                let offset = i32::from(self.dac_sample) - i32::from(DAC_MIDPOINT);
+                panned.level = offset << DAC_LEVEL_SHIFT;
+            }
+            output[0] += self.variant.dac_output(panned.level, panned.left);
+            output[1] += self.variant.dac_output(panned.level, panned.right);
+        }
+        self.special.end_boundary();
+        output
+    }
+
+    /// One native sample scaled to 16 bits: [`Opn2::clock_native_sample`]
+    /// times 16.
+    pub fn clock_sample_i16(&mut self) -> [i16; 2] {
+        self.clock_native_sample().map(|side| {
+            i16::try_from(side * I16_SCALE).expect("six ladder levels times 16 fit 16 bits")
+        })
+    }
+
+    /// Fills `out` with `[left, right]` frames at `sample_rate_hz`, linearly
+    /// interpolated between native samples and scaled so ±2048 native is
+    /// ±1.0. Calls continue exactly where the last one stopped, so splitting
+    /// a render into chunks changes nothing.
+    ///
+    /// The resampler runs two native samples ahead of its output. Mixing this
+    /// with direct [`Opn2::clock_native_sample`] calls skips those samples
+    /// from the resampled stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `sample_rate_hz` is 0.
+    pub fn render_stereo_f32(&mut self, sample_rate_hz: u32, out: &mut [[f32; 2]]) {
+        let mut resampler = self.resampler;
+        resampler.render(self.master_clock_hz, sample_rate_hz, out, || {
+            self.clock_native_sample()
+        });
+        self.resampler = resampler;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_discrete_ladder_steps_away_from_zero() {
+        let discrete = |level, panned| ChipVariant::Ym2612Discrete.dac_output(level, panned);
+        let levels: Vec<i32> = [-256, -2, -1, 0, 1, 255]
+            .into_iter()
+            .map(|level| discrete(level, true))
+            .collect();
+        assert_eq!(levels, [-259, -5, -4, 4, 5, 259]);
+        assert_eq!(discrete(0, true) - discrete(-1, true), 8, "a 7-step gap");
+        for level in -256..256 {
+            let expected = if level >= 0 { level + 4 } else { level - 3 };
+            assert_eq!(discrete(level, true), expected);
+            let rail = if level >= 0 { 4 } else { -4 };
+            assert_eq!(discrete(level, false), rail, "a muted side leaks the rail");
+            assert_eq!(ChipVariant::Ym3438Cmos.dac_output(level, true), level);
+            assert_eq!(ChipVariant::Ym3438Cmos.dac_output(level, false), 0);
+        }
+    }
+
+    #[test]
+    fn six_full_scale_ladders_fit_16_bits() {
+        let loudest = 6 * ChipVariant::Ym2612Discrete.dac_output(-256, true);
+        assert_eq!(loudest, -1554);
+        assert_eq!(6 * ChipVariant::Ym2612Discrete.dac_output(255, true), 1554);
+        assert!(i16::try_from(loudest * I16_SCALE).is_ok());
+    }
+
+    #[test]
+    fn a_silent_chip_outputs_the_ladder_offset() {
+        let mut discrete = Opn2::new(ChipVariant::Ym2612Discrete);
+        let mut cmos = Opn2::new(ChipVariant::Ym3438Cmos);
+        for _ in 0..100 {
+            assert_eq!(discrete.clock_native_sample(), [24, 24]);
+            assert_eq!(cmos.clock_native_sample(), [0, 0]);
+        }
+        for bank in 0..2 {
+            for offset in 0..3 {
+                discrete.write_register(bank, 0xB4 + offset, 0x00);
+            }
+        }
+        assert_eq!(
+            discrete.clock_native_sample(),
+            [24, 24],
+            "muted sides leak the rail"
+        );
+    }
+
+    #[test]
+    fn invalid_banks_are_ignored() {
+        let mut chip = Opn2::new(ChipVariant::Ym3438Cmos);
+        chip.write_register(2, 0x2B, 0x80);
+        chip.write_register(255, 0x2B, 0x80);
+        assert!(!chip.dac_enabled);
+    }
+
+    #[test]
+    fn data_ports_follow_the_latched_bank() {
+        let mut chip = Opn2::new(ChipVariant::Ym3438Cmos);
+        chip.write_port(2, 0xB4);
+        chip.write_port(1, 0x00);
+        assert!(!chip.channels[3].left, "port 1 wrote to the latched bank 1");
+        chip.write_port(0, 0x2B);
+        chip.write_port(3, 0x80);
+        assert!(chip.dac_enabled, "port 3 wrote to the latched bank 0");
+        chip.write_port(4, 0x2B);
+        chip.write_port(7, 0x00);
+        assert!(!chip.dac_enabled, "ports 4 and 7 are ports 0 and 3");
+    }
+
+    #[test]
+    fn envelopes_update_on_every_third_sample() {
+        // S4 with AR 31 and D1R 31: rate 62 or more, 8 steps per update.
+        // The updates fall on every third sample from the third: 2, 5, 8
+        // and on. The key-on reaches the envelope on sample 2, after that
+        // sample's update, where AR 31 attacks at once. The first decay step
+        // comes with the next update, on sample 5.
+        let mut chip = Opn2::new(ChipVariant::Ym3438Cmos);
+        chip.write_register(0, 0x5C, 0x1F);
+        chip.write_register(0, 0x6C, 0x1F);
+        chip.write_register(0, 0x8C, 0xF0);
+        chip.write_register(0, 0x28, 0x80);
+        let levels: Vec<u16> = (0..30)
+            .map(|_| {
+                chip.clock_native_sample();
+                chip.channels[0].operators[3].envelope.attenuation
+            })
+            .collect();
+        let expected: Vec<u16> = (0..30)
+            .map(|sample| match sample {
+                0..=1 => 0x3FF,
+                sample => 8 * ((sample + 1) / 3 - 1),
+            })
+            .collect();
+        assert_eq!(levels, expected);
+    }
+}
