@@ -106,11 +106,11 @@
 //! counting the first sample after the write as sample 0.
 //!
 //! The F-number can reach more slots on the same sample when `$A0` lands
-//! without `$A4`. AR and D1R use TL's slot rule with the values written a
-//! sample earlier. A key-on that reaches the envelope when AR is written
-//! still finds the old AR on every slot, unless the write immediately
-//! preceded that key-on's `$28` on the same boundary. Then `$28` carries
-//! the new AR to every slot.
+//! without `$A4`. Envelope rate registers (AR, KS, D1R, D2R and RR) use
+//! TL's slot rule with the values written a sample earlier. A key-on that
+//! reaches the envelope when `$50` is written still finds the old KS and AR
+//! on every slot, unless the write immediately preceded that key-on's `$28`
+//! on the same boundary. Then `$28` carries the new KS and AR to every slot.
 //!
 //! For the other rows in the table, compare S1 and S4 with channel 1.
 //! Channel 2 hears each write one sample later. Channels 3 and 5 hear a
@@ -166,7 +166,7 @@
 //! operators computed before that slot miss it until the next sample. The
 //! model takes every write on a boundary, so that skew is not modeled. Nor
 //! is a second write on one boundary landing behind the first, except the
-//! measured `$A0` behind its `$A4` and `$28` behind an AR.
+//! measured `$A0` behind its `$A4` and `$28` behind `$50` (KS/AR).
 //!
 //! # Not modeled
 //!

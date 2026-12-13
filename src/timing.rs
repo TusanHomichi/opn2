@@ -38,12 +38,16 @@
 //! write the first slot of its input whatever else was written with it.
 //! DT is on slot 6 though MUL, in the same register, is on 14: the
 //! black-box comparison found DT's latencies unchanged where MUL's moved.
-//! D2R, RR, SL and KS use slot 6.
+//! SL, AM and SSG remain on slot 6.
 //!
-//! The attack and first decay rates share a delay. A D1R change from
-//! 28 to 8, swept over 12 consecutive samples on each of the 24 slots,
-//! hits the same envelope updates as an AR change. Writes to D1R leave
-//! the AM enable bit in the same register on the control timing.
+//! All five envelope rate registers (AR, KS, D1R, D2R and RR) share a
+//! delay. Swept across all 24 slots, active-note changes to AR, KS (in
+//! attack, decay, sustain and release), D1R, D2R and RR all cross the same
+//! envelope updates and share the same 1-sample buffered line: slots 14
+//! and on take a write up on the sample after the boundary it lands on,
+//! and slots 0-13 a sample later still. Writes to D1R leave the AM enable
+//! bit in `$60` on the control timing, and writes to RR leave SL in `$80`
+//! on the control timing.
 //!
 //! Writes of AR 24, 26 or 28 timed during an AR 14 attack at
 //! key code 18, landing on each of 240 consecutive samples, fit TL's
@@ -66,28 +70,28 @@
 //! and from a finished release, and start low from a release under way.
 //! Written before the `$28`, the AR reaches every slot's key-on, those
 //! four included, with the slot fresh from power-on, fully released or
-//! still releasing. So a `$28` right after an AR on one boundary carries
-//! the AR it finds to each key-on edge it makes ([`crate::key`]), and the
-//! slots whose key path is shorter than their AR path
-//! ([`Input::delay`]) start their attack with it. The other slots have
-//! taken that AR up by their key edge anyway, and a later AR from the
-//! boundaries since stands. That a `$28` lands behind an earlier write
-//! reads, as with `$A0` behind `$A4`, as the chip taking the writes in turn;
-//! no measurement covers AR written between two `$28` writes on one
-//! boundary, and this model gives the key-on the AR the `$28` found.
-//! Written a sample or more before the `$28`, AR reaches every slot by its
-//! key edge.
+//! still releasing. So a `$28` right after a `$50` (KS/AR) write on one
+//! boundary carries the KS and AR it finds to each key-on edge it makes
+//! ([`crate::key`]), and the slots whose key path is shorter than their
+//! rate path ([`Input::delay`]) start their attack with them. The other
+//! slots have taken that `$50` write up by their key edge anyway, and a
+//! later `$50` write from the boundaries since stands. That a `$28` lands
+//! behind an earlier write reads, as with `$A0` behind `$A4`, as the chip
+//! taking the writes in turn; no measurement covers `$50` written between
+//! two `$28` writes on one boundary, and this model gives the key-on the
+//! KS and AR the `$28` found. Written a sample or more before the `$28`,
+//! `$50` reaches every slot by its key edge.
 
 /// The inputs an operator takes up, by the first slot that hears a write
 /// within the sample it lands before (see the module notes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
-    /// `$28` key edges, the CSM key, FB, DT and the envelope's registers
-    /// except AR, D1R and TL. These control inputs start at slot 6.
+    /// `$28` key edges, the CSM key, FB, DT and the envelope's non-rate
+    /// registers except TL (AM, SL, SSG). These control inputs start at slot 6.
     Control,
-    /// AR and D1R start at slot 14, a sample behind TL. A key-on
-    /// immediately following an AR write can carry the AR sooner.
-    AttackDecay,
+    /// AR, KS, D1R, D2R and RR start at slot 14, a sample behind TL. A
+    /// key-on immediately following a `$50` write can carry KS and AR sooner.
+    Rates,
     /// TL, MUL and algorithm routing change at slot 14. Check modulators
     /// at the operator slot and carriers at the accumulator slot.
     Scale,
@@ -106,7 +110,7 @@ impl Input {
         match self {
             Input::Control => 6,
             Input::Pitch => 8,
-            Input::AttackDecay | Input::Scale => 14,
+            Input::Rates | Input::Scale => 14,
             Input::PairedPitch => 16,
         }
     }
@@ -119,9 +123,9 @@ impl Input {
 
     /// Samples from the boundary a write lands on to the first sample the
     /// operator in `slot` computes with it: none or one by the slot rule,
-    /// and one more for the sample AR and D1R spend waiting.
+    /// and one more for the sample envelope rates spend waiting.
     pub(crate) const fn delay(self, slot: usize) -> usize {
-        let behind = matches!(self, Input::AttackDecay) as usize;
+        let behind = matches!(self, Input::Rates) as usize;
         behind + !self.reaches_at_once(slot) as usize
     }
 }
@@ -259,7 +263,7 @@ mod tests {
         for slot in 0..24 {
             let late = usize::from(slot < 14);
             assert_eq!(Input::Scale.delay(slot), late, "slot {slot}");
-            assert_eq!(Input::AttackDecay.delay(slot), 1 + late, "slot {slot}");
+            assert_eq!(Input::Rates.delay(slot), 1 + late, "slot {slot}");
             assert_eq!(Input::Control.delay(slot), usize::from(slot < 6));
         }
     }

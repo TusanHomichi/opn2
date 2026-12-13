@@ -1,7 +1,7 @@
 //! When envelope steps land, against black-box measurements of a chip: the
 //! update counter's overflow, the larger steps of rates 49, 53 and 57, when
-//! an AR write reaches each slot, and the first sustain step after an
-//! instant attack at SL 0.
+//! envelope rate writes (AR, KS, D1R, D2R and RR) reach each slot, and the
+//! first sustain step after an instant attack at SL 0.
 
 mod common;
 
@@ -260,8 +260,9 @@ fn ar_written(
     samples
 }
 
-/// Measured delay for an AR or D1R write, in native samples.
-fn attack_decay_pickup(slot: usize) -> usize {
+/// Measured delay for an envelope rate write (AR, KS, D1R, D2R, RR), in
+/// native samples.
+fn rate_pickup(slot: usize) -> usize {
     if slot >= 14 { 1 } else { 2 }
 }
 
@@ -288,7 +289,7 @@ fn an_ar_write_reaches_slots_14_and_on_a_sample_after_it_lands_and_the_others_tw
         for operator in 0..4 {
             let slot = slot(channel, operator);
             let name = format!("channel {} S{}", channel + 1, operator + 1);
-            let old_offset = attack_decay_pickup(slot) - control_pickup(slot);
+            let old_offset = rate_pickup(slot) - control_pickup(slot);
             let mut keyed = lone(
                 channel,
                 operator,
@@ -720,7 +721,7 @@ fn a_decay_rate_write_crosses_the_measured_update_for_each_slot() {
                 let heard = first_difference(&before, &after);
                 // Slots 0–13 first use D1R two samples after the write,
                 // slots 14–23 one sample after it.
-                let at_update = (landing + attack_decay_pickup(id)) % 3 == 2;
+                let at_update = (landing + rate_pickup(id)) % 3 == 2;
                 assert_eq!(
                     heard.is_some(),
                     at_update,
@@ -733,6 +734,207 @@ fn a_decay_rate_write_crosses_the_measured_update_for_each_slot() {
                 before = after;
             }
             assert_eq!(distinct, 4);
+        }
+    }
+}
+
+/// Active-note KS, D2R and RR writes follow the same delayed slot-14 uptake as
+/// AR and D1R: moving the write one sample later changes the output exactly
+/// when `landing + rate_pickup(slot)` crosses an envelope update (`% 3 == 2`).
+#[test]
+fn ks_d2r_and_rr_writes_cross_the_measured_update_for_each_slot() {
+    let cases: [(&str, Operator, u8, u8, bool, u8); 3] = [
+        (
+            "KS in decay",
+            Operator {
+                key_scale_attack: 31,
+                am_decay: 16,
+                sustain_rate: 0,
+                ..HELD
+            },
+            7,
+            0x50,
+            false,
+            (3 << 6) | 31,
+        ),
+        (
+            "D2R in sustain",
+            Operator {
+                key_scale_attack: 31,
+                am_decay: 0,
+                sustain_rate: 0,
+                sustain_release: 0x0F,
+                ..HELD
+            },
+            4,
+            0x70,
+            false,
+            31,
+        ),
+        (
+            "RR in release",
+            Operator {
+                key_scale_attack: 31,
+                am_decay: 0,
+                sustain_rate: 0,
+                sustain_release: 0xF0,
+                ..HELD
+            },
+            4,
+            0x80,
+            true,
+            0xFF,
+        ),
+    ];
+    for (label, patch, block, reg, release_first, to) in cases {
+        for channel in 0..6 {
+            for operator in 0..4 {
+                let mut active = lone(channel, operator, patch, block, 1024);
+                render(&mut active, 200);
+                key(&mut active, channel, 0xF);
+                if release_first {
+                    render(&mut active, 60);
+                    key(&mut active, channel, 0);
+                    render(&mut active, 90);
+                } else {
+                    render(&mut active, 150);
+                }
+                let sample = |delay| {
+                    let mut chip = active.clone();
+                    let mut wave = render(&mut chip, delay);
+                    write_operator_register(&mut chip, channel, operator, reg, to);
+                    wave.extend(render(&mut chip, 60 - delay));
+                    wave
+                };
+                let mut before = sample(0);
+                let mut distinct = 0;
+                for delay in 0..12 {
+                    let after = sample(delay + 1);
+                    let landing = 350 + delay;
+                    let id = slot(channel, operator);
+                    let heard = first_difference(&before, &after);
+                    let at_update = (landing + rate_pickup(id)) % 3 == 2;
+                    assert_eq!(
+                        heard.is_some(),
+                        at_update,
+                        "{label}: slot {id}, landing {landing}, first difference {heard:?}"
+                    );
+                    if let Some(first) = heard {
+                        assert!(first >= delay, "{label}: changed before the write");
+                        distinct += 1;
+                    }
+                    before = after;
+                }
+                assert_eq!(
+                    distinct,
+                    4,
+                    "{label}: channel {} S{}",
+                    channel + 1,
+                    operator + 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_on_finds_the_old_ks_when_ks_is_written_two_or_three_samples_after_it() {
+    // Block 7, F-number 0x400 (key code 30), AR 17: KS 0 gives rate 37 (slow),
+    // KS 3 gives rate 63 (instant). Writing KS 3 two or three samples after
+    // `$28` misses the key-on on every slot, channels 1 and 2 included.
+    for channel in 0..6 {
+        for operator in 0..4 {
+            let name = format!("channel {} S{}", channel + 1, operator + 1);
+            let note = |ks: u8| {
+                let patch = Operator {
+                    key_scale_attack: (ks << 6) | 17,
+                    sustain_release: 0x0F,
+                    ..Operator::SINE
+                };
+                let mut chip = lone(channel, operator, patch, 7, 0x400);
+                render(&mut chip, 200);
+                key(&mut chip, channel, 0xF);
+                chip
+            };
+            for after in [2, 3] {
+                let run = |from_ks: u8, to_ks: Option<u8>| {
+                    let mut chip = note(from_ks);
+                    let mut samples = render(&mut chip, after);
+                    if let Some(to_ks) = to_ks {
+                        write_operator_register(
+                            &mut chip,
+                            channel,
+                            operator,
+                            0x50,
+                            (to_ks << 6) | 17,
+                        );
+                    }
+                    samples.extend(render(&mut chip, 400));
+                    samples
+                };
+                assert!(
+                    run(3, Some(0)) == run(3, None),
+                    "{name}: KS 0 written {after} samples after a KS 3 instant key-on"
+                );
+                let instant = run(3, None);
+                let slowed = run(0, Some(3));
+                let first = first_difference(&slowed, &instant);
+                assert!(
+                    first.is_some_and(|first| first <= 6),
+                    "{name}: KS 3 written {after} samples after a KS 0 slow key-on"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ks_written_right_before_its_key_on_reaches_every_slots_key_on() {
+    // Block 7, F-number 0x400 (key code 30), AR 17: KS 0 gives rate 37 (slow),
+    // KS 3 gives rate 63 (instant). Changing only KS right before `$28`
+    // reaches every slot's key-on; written after `$28`, it misses slots 8-11.
+    for channel in 0..6 {
+        for operator in 0..4 {
+            let late_attack = (8..12).contains(&slot(channel, operator));
+            let patch = Operator {
+                key_scale_attack: 17,
+                sustain_release: 0x0F,
+                ..Operator::SINE
+            };
+            let mut base = lone(channel, operator, patch, 7, 0x400);
+            render(&mut base, 200);
+            let run = |order: Order| {
+                let mut chip = base.clone();
+                let write_ks = |chip: &mut Opn2| {
+                    write_operator_register(chip, channel, operator, 0x50, 0xC0 | 17)
+                };
+                match order {
+                    Order::Before(samples) => {
+                        write_ks(&mut chip);
+                        render(&mut chip, samples);
+                        key(&mut chip, channel, 0xF);
+                    }
+                    Order::ArThenKey => {
+                        render(&mut chip, 9);
+                        write_ks(&mut chip);
+                        key(&mut chip, channel, 0xF);
+                    }
+                    Order::KeyThenAr => {
+                        render(&mut chip, 9);
+                        key(&mut chip, channel, 0xF);
+                        write_ks(&mut chip);
+                    }
+                }
+                render(&mut chip, 400)
+            };
+            let settled = run(Order::Before(9));
+            let name = format!("channel {} S{}", channel + 1, operator + 1);
+            assert!(run(Order::ArThenKey) == settled, "{name}: KS, then `$28`");
+            assert_eq!(
+                run(Order::KeyThenAr) != settled,
+                late_attack,
+                "{name}: `$28`, then KS"
+            );
         }
     }
 }

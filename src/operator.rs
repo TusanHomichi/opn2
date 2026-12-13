@@ -19,7 +19,7 @@
 //! feedback, halved: a full-scale modulator moves the phase ±4 cycles.
 
 use crate::envelope::{Envelope, EnvelopeRegisters, KeyEdges, total_attenuation};
-use crate::key::KeyInput;
+use crate::key::{AttackWrite, KeyInput};
 use crate::phase::{self, Pitch};
 use crate::tables::ROMS;
 use crate::timing::Input;
@@ -49,8 +49,8 @@ pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
     }
 }
 
-/// DT and the envelope registers. AR and D1R have their own timing
-/// within this group (see [`Operator::take_up`]).
+/// DT and the envelope registers. The rate registers (KS, AR, D1R, D2R and
+/// RR) have their own timing within this group (see [`Operator::take_up`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControlRegisters {
     /// Detune, `$30` bits 6-4.
@@ -106,6 +106,37 @@ impl OperatorRegisters {
     }
 }
 
+/// Envelope rate registers at the end of the previous sample, taken up
+/// together on [`Input::Rates`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RateLine {
+    key_scale: u8,
+    attack_rate: u8,
+    decay_rate: u8,
+    sustain_rate: u8,
+    release_rate: u8,
+}
+
+impl RateLine {
+    fn from_envelope(envelope: EnvelopeRegisters) -> Self {
+        RateLine {
+            key_scale: envelope.key_scale,
+            attack_rate: envelope.attack_rate,
+            decay_rate: envelope.decay_rate,
+            sustain_rate: envelope.sustain_rate,
+            release_rate: envelope.release_rate,
+        }
+    }
+
+    fn apply_to(self, envelope: &mut EnvelopeRegisters) {
+        envelope.key_scale = self.key_scale;
+        envelope.attack_rate = self.attack_rate;
+        envelope.decay_rate = self.decay_rate;
+        envelope.sustain_rate = self.sustain_rate;
+        envelope.release_rate = self.release_rate;
+    }
+}
+
 /// One operator's registers and running state.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Operator {
@@ -116,10 +147,9 @@ pub(crate) struct Operator {
     /// (see [`crate::channel`]).
     registers: OperatorRegisters,
     pub(crate) envelope: Envelope,
-    /// Rates at the end of the previous sample, taken up together
-    /// on [`Input::AttackDecay`]. Only AR can ride a key edge.
-    attack_rate_line: u8,
-    decay_rate_line: u8,
+    /// Rate registers at the end of the previous sample, taken up together
+    /// on [`Input::Rates`]. Only `$50` (KS and AR) can ride a key edge.
+    rate_line: RateLine,
     /// The 20-bit phase counter.
     phase: u32,
     /// The key state the envelope last saw: `$28` or the CSM key. Edges
@@ -136,38 +166,39 @@ impl Operator {
     }
 
     /// Starts computing with the registers of the inputs `taken` picks: as
-    /// last written, with AR and D1R from a sample earlier.
+    /// last written, with envelope rate registers (KS, AR, D1R, D2R, RR)
+    /// from a sample earlier.
     pub(crate) fn take_up(&mut self, taken: impl Fn(Input) -> bool) {
         if taken(Input::Control) {
-            let current = self.registers.control.envelope;
+            let current = RateLine::from_envelope(self.registers.control.envelope);
             self.registers.control = self.written.control;
-            let envelope = &mut self.registers.control.envelope;
-            envelope.attack_rate = current.attack_rate;
-            envelope.decay_rate = current.decay_rate;
+            current.apply_to(&mut self.registers.control.envelope);
         }
-        if taken(Input::AttackDecay) {
-            let envelope = &mut self.registers.control.envelope;
-            envelope.attack_rate = self.attack_rate_line;
-            envelope.decay_rate = self.decay_rate_line;
+        if taken(Input::Rates) {
+            self.rate_line
+                .apply_to(&mut self.registers.control.envelope);
         }
         if taken(Input::Scale) {
             self.registers.scale = self.written.scale;
         }
     }
 
-    /// AR as written on the boundary now open, when a write there changed
-    /// it: what a `$28` written now carries to its key-ons.
-    pub(crate) fn attack_rate_written_on_boundary(&self) -> Option<u8> {
-        let written = self.written.control.envelope.attack_rate;
-        (written != self.attack_rate_line).then_some(written)
+    /// KS and AR as written on the boundary now open, when a `$50` write there
+    /// changed either field: what a `$28` written now carries to its key-ons.
+    pub(crate) fn attack_written_on_boundary(&self) -> Option<AttackWrite> {
+        let written = self.written.control.envelope;
+        (written.key_scale != self.rate_line.key_scale
+            || written.attack_rate != self.rate_line.attack_rate)
+            .then_some(AttackWrite {
+                key_scale: written.key_scale,
+                attack_rate: written.attack_rate,
+            })
     }
 
-    /// Finish taking up this sample's inputs before advancing AR and D1R.
+    /// Finish taking up this sample's inputs before advancing the rate line.
     pub(crate) fn end_sample(&mut self) {
         self.take_up(|_| true);
-        let written = self.written.control.envelope;
-        self.attack_rate_line = written.attack_rate;
-        self.decay_rate_line = written.decay_rate;
+        self.rate_line = RateLine::from_envelope(self.written.control.envelope);
     }
 
     /// Starts computing with every register as last written, as long
@@ -185,7 +216,7 @@ impl Operator {
     /// black-box measurement of key-off finds, and a key-on edge drops its
     /// sample's update, as measurement of short re-keys finds, as does a
     /// key-off reaching an attack (see [`crate::envelope`] and
-    /// [Timing](crate#timing)). A key-on starts with the AR its `$28`
+    /// [Timing](crate#timing)). A key-on starts with the KS and AR its `$28`
     /// carries, if any (see [`crate::timing`]). `extra_key` holds the key
     /// on for this sample on top of `$28`; CSM uses it. A key-on edge
     /// restarts the phase counter.
@@ -205,8 +236,9 @@ impl Operator {
         let edges = self.key_edges(states.clone());
         self.envelope
             .before_keys(&registers, key_code, eg_counter, edges);
-        if let Some(attack_rate) = keys.attack_rate.filter(|_| edges.on) {
-            self.registers.control.envelope.attack_rate = attack_rate;
+        if let Some(attack) = keys.attack.filter(|_| edges.on) {
+            self.registers.control.envelope.key_scale = attack.key_scale;
+            self.registers.control.envelope.attack_rate = attack.attack_rate;
         }
         for state in states {
             self.set_key(state, key_code);
@@ -414,6 +446,34 @@ mod tests {
         }
         op.end_sample();
         assert_eq!(op.registers.control.envelope.decay_rate, 24);
+    }
+
+    #[test]
+    fn consecutive_rate_writes_buffer_ks_d2r_and_rr_and_leave_sl_on_control() {
+        let mut op = Operator::default();
+        op.write(0x5, 10); // KS 0, AR 10
+        op.write(0x7, 4);
+        op.write(0x8, (15 << 4) | 2);
+        op.take_up_all();
+        for (ks, d2r, sl, rr, prev_ks, prev_d2r, prev_rr) in [
+            (3, 28, 2, 15, 0, 4, 2),
+            (1, 12, 7, 6, 3, 28, 15),
+            (2, 24, 0, 11, 1, 12, 6),
+        ] {
+            op.write(0x5, (ks << 6) | 10);
+            op.write(0x7, d2r);
+            op.write(0x8, (sl << 4) | rr);
+            op.take_up(|input| input == Input::Control);
+            assert_eq!(op.registers.control.envelope.sustain_level, sl);
+            op.end_sample();
+            assert_eq!(op.registers.control.envelope.key_scale, prev_ks);
+            assert_eq!(op.registers.control.envelope.sustain_rate, prev_d2r);
+            assert_eq!(op.registers.control.envelope.release_rate, prev_rr);
+        }
+        op.end_sample();
+        assert_eq!(op.registers.control.envelope.key_scale, 2);
+        assert_eq!(op.registers.control.envelope.sustain_rate, 24);
+        assert_eq!(op.registers.control.envelope.release_rate, 11);
     }
 
     #[test]
