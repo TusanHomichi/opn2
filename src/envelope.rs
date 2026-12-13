@@ -23,8 +23,12 @@
 //!   formula would carry it past 0, which no 10-bit attenuation holds, and
 //!   no source consulted says what the chip does there. This model's
 //!   choice: an attack at 0 has finished, and stays at 0 until it turns.
-//! - Decay, sustain and release add the increment, capped at 0x3FF. Decay
-//!   becomes sustain when the attenuation's top five bits equal SL's
+//! - Decay, sustain and release add the increment, capped at 0x3FF. At
+//!   the next sample, a level in the last 16 codes goes to 0x3FF unless
+//!   an attack takes it over. This happens even between rate updates.
+//!   The external, aligned re-key probe in `tests/envelope_timing.rs`
+//!   distinguishes this from clamping on the step or at the next update.
+//! - Decay becomes sustain when the attenuation's top five bits equal SL's
 //!   five-bit level: SL itself, with SL 15 widened to 31, so its 3 dB steps
 //!   end at 93 dB. The transition is one-way and does not clamp.
 //! - That test is an equality, not a threshold (black-box measurement).
@@ -81,6 +85,7 @@ use crate::tables::{MAX_ATTENUATION, eg_increment};
 /// The attenuation bits below SL's five-bit level: each band is 32 steps,
 /// 3 dB.
 const SUSTAIN_BAND_SHIFT: u32 = 5;
+const SILENCE_BAND: u16 = 0x3F0;
 
 /// The four ADSR phases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +210,11 @@ impl Envelope {
         eg_counter: Option<u16>,
         edges: KeyEdges,
     ) {
+        // Inspect the level carried into this sample. An edge into
+        // attack can still use the last step, even inside the band.
+        if !edges.on && self.phase != Phase::Attack && self.attenuation >= SILENCE_BAND {
+            self.attenuation = MAX_ATTENUATION;
+        }
         let dropped = edges.on || (edges.off && self.phase == Phase::Attack);
         match eg_counter {
             Some(counter) if !dropped => self.update(registers, key_code, counter),
@@ -631,9 +641,71 @@ mod tests {
     }
 
     #[test]
-    fn full_decay_at_the_top_rate_takes_128_updates() {
-        // D1R 31 takes 124 updates to SL 15's band at 992, and D2R 31 the
-        // last 4 to the floor.
+    fn the_silence_band_is_tested_on_samples_between_updates() {
+        let regs = EnvelopeRegisters {
+            attack_rate: 14,
+            decay_rate: 0,
+            sustain_rate: 0,
+            ..registers()
+        };
+        for level in 0x3e0..=0x3ff {
+            for phase in [Phase::Decay, Phase::Sustain, Phase::Release, Phase::Attack] {
+                for on in [false, true] {
+                    let mut envelope = Envelope {
+                        phase,
+                        attenuation: level,
+                        ssg_toggled: false,
+                    };
+                    envelope.before_keys(&regs, 0, None, KeyEdges { on, off: false });
+                    if on {
+                        envelope.key_on(&regs, 0);
+                    }
+                    envelope.after_keys(&regs, false);
+                    let silent = level >= 1008 && phase != Phase::Attack && !on;
+                    let want = if silent { MAX_ATTENUATION } else { level };
+                    assert_eq!(envelope.attenuation, want, "{phase:?} at {level}, on={on}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_step_into_the_silence_band_can_still_be_retraced() {
+        let regs = EnvelopeRegisters {
+            attack_rate: 14,
+            release_rate: 15,
+            ..registers()
+        };
+        let mut envelope = Envelope {
+            phase: Phase::Release,
+            attenuation: 1000,
+            ssg_toggled: false,
+        };
+        envelope.clock(&regs, 0, Some(1));
+        assert_eq!(envelope.attenuation, 1008);
+        let mut early = envelope;
+        early.before_keys(
+            &regs,
+            0,
+            None,
+            KeyEdges {
+                on: true,
+                off: false,
+            },
+        );
+        early.key_on(&regs, 0);
+        early.after_keys(&regs, false);
+        assert_eq!(early.attenuation, 1008);
+        early.clock(&regs, 0, None);
+        assert_eq!(early.attenuation, 1008, "a slow attack keeps the level");
+        envelope.clock(&regs, 0, None);
+        assert_eq!(envelope.attenuation, MAX_ATTENUATION);
+    }
+
+    #[test]
+    fn full_decay_at_the_top_rate_hits_the_silence_band_on_update_126() {
+        // D1R 31 takes 124 updates to SL 15. D2R 31 adds eight on
+        // each of the next two. The next sample has no rate update.
         let mut registers = registers();
         registers.decay_rate = 31;
         registers.sustain_rate = 31;
@@ -646,10 +718,16 @@ mod tests {
         };
         let count = updates_until(&mut envelope, &registers, 0, |e| e.phase == Phase::Sustain);
         assert_eq!((count, envelope.attenuation), (124, 992));
-        let count = updates_until(&mut envelope, &registers, 124, |e| {
-            e.attenuation == MAX_ATTENUATION
-        });
-        assert_eq!(count, 4);
+        envelope.clock(&registers, 0, Some(124));
+        assert_eq!(envelope.attenuation, 1000);
+        envelope.clock(&registers, 0, Some(125));
+        assert_eq!(envelope.attenuation, 1008);
+        envelope.clock(&registers, 0, None);
+        assert_eq!(envelope.attenuation, MAX_ATTENUATION);
+        for counter in [126, 127] {
+            envelope.clock(&registers, 0, Some(counter));
+            assert_eq!(envelope.attenuation, MAX_ATTENUATION);
+        }
     }
 
     #[test]

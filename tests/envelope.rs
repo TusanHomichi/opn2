@@ -114,7 +114,8 @@ fn release_fades_to_silence_and_stays_there() {
     let mut chip = sine(BLOCK, FNUM, 1);
     render_left(&mut chip, 1000);
     key(&mut chip, 0, 0);
-    // RR 15 is rate 62 or more: 8 steps per update, 128 updates to 0x3FF.
+    // RR 15 reaches the silence band after 126 updates of eight.
+    // Allow two further updates for the key and output pipeline.
     let time = time_to_silence(&mut chip, 2000);
     assert!(time <= 3 * 128, "silent after {time} samples");
     assert!(

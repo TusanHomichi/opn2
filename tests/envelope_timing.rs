@@ -621,3 +621,70 @@ fn an_instant_attack_at_sl_0_takes_its_first_d2r_step_at_the_second_update() {
         }
     }
 }
+
+/// A second attack on the same boundary, either from the tail of a note
+/// or from rest. Both runs write the attack rate at sample 400.
+fn from_tail(
+    channel: usize,
+    operator: usize,
+    sustain: u8,
+    held: usize,
+    gap: usize,
+    from_rest: bool,
+) -> Vec<[i32; 2]> {
+    let patch = Operator {
+        am_decay: 31,
+        sustain_rate: sustain,
+        ..HELD
+    };
+    let mut chip = lone(channel, operator, patch, 4, 1024);
+    render(&mut chip, 200);
+    if !from_rest {
+        key(&mut chip, channel, 0xF);
+    }
+    render(&mut chip, 200);
+    write_operator_register(&mut chip, channel, operator, 0x50, 14);
+    render(&mut chip, held - 200);
+    if !from_rest {
+        key(&mut chip, channel, 0);
+    }
+    render(&mut chip, gap);
+    key(&mut chip, channel, 0xF);
+    render(&mut chip, 800)
+}
+
+#[test]
+fn the_silence_band_changes_the_first_sample_of_a_second_attack() {
+    // Measured with a lone carrier in algorithm 7. At the stated hold
+    // length, the entire new attack agrees with a first key-on from
+    // rest. One sample shorter, the new attack starts at a different
+    // attenuation. The first audible disagreement then depends on the
+    // slot and pitch. Slow and fast D2R enter the band on different ticks.
+    for (channel, operator, slow, fast, slow_diff, fast_diff) in [
+        (0, 3, 406, 379, 246, 222),
+        (5, 0, 406, 379, 247, 223),
+        (3, 1, 404, 377, 246, 222),
+        (4, 2, 404, 377, 245, 221),
+    ] {
+        for (rate, boundary, gap, first) in [
+            (24, slow, 2, slow_diff),
+            (31, fast, 2, fast_diff),
+            (31, fast - 2, 4, fast_diff),
+        ] {
+            for held in [boundary - 1, boundary] {
+                let fresh = from_tail(channel, operator, rate, held, gap, true);
+                let repeated = from_tail(channel, operator, rate, held, gap, false);
+                let diff = first_difference(&fresh, &repeated);
+                assert_eq!(
+                    diff,
+                    (held < boundary).then_some(first),
+                    "channel {channel}, slot {operator}, D2R {rate}, hold {held}, gap {gap}"
+                );
+            }
+        }
+        // A stopped second decay never reaches the silence band here.
+        let fresh = from_tail(channel, operator, 0, 380, 2, true);
+        let held = from_tail(channel, operator, 0, 380, 2, false);
+        assert_ne!(fresh, held);
+    }
+}
