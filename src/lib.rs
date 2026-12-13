@@ -85,8 +85,9 @@
 //! | write | S1 | S2 | S3 | S4 | path |
 //! |---|---|---|---|---|---|
 //! | pan `$B4` | 0 | 0 | 0 | 0 | the output stage, past the FM latch |
-//! | TL `$40` | 2 | 2 | 2 | 1 | the operator computation, then the FM output latch |
-//! | MUL `$30`, or `$A4` and `$A0` together | 3 | 3 | 3 | 2 | the phase step at the end of the sample, then the latch |
+//! | AMS `$B4` | 2 | 1 | 2 | 1 | the operator computation, then the FM output latch |
+//! | TL `$40`, AM `$60` | 2 | 2 | 2 | 1 | the operator computation, then the FM output latch |
+//! | DT/MUL `$30`, or `$A4` and `$A0` together | 3 | 3 | 3 | 2 | the phase step at the end of the sample, then the latch |
 //! | `$A4`, then `$A0` a sample later | 4 | 3 | 4 | 3 | the same from `$A4`, for a lone `$A0` |
 //! | S1 carrier switched by `$B0` | 2 | - | - | - | the accumulator, then the latch |
 //! | FB `$B0` | 2 | - | - | - | S1's one-sample delay, then the latch |
@@ -96,18 +97,22 @@
 //! Channel 6's DAC level, `$2A` and `$2B`, is heard at once, and its pan bits
 //! as channel 6's FM pan bits are, a sample later.
 //!
-//! Each operator reads its inputs at a particular slot. For TL, MUL and
-//! modulator selection, slots 0–13 use the previous value and slots 14–23
-//! use the new one. Carrier selection also changes at slot 14, but the
-//! channel accumulator reads it twelve slots after the operator starts.
-//! Only S1 on channels 1 and 2 reaches the accumulator before slot 14.
-//! When switching to or from algorithm 7, the first changed sample from
-//! S1 alone is therefore **2, 3, 1, 2, 1, 2** for channels 1 through 6,
-//! counting the first sample after the write as sample 0.
+//! Each operator reads its inputs at a particular slot. For DT, MUL, TL,
+//! AM enable (`$60` bit 7) and modulator selection, slots 0–13 use the
+//! previous value and slots 14–23 use the new one. Carrier selection also
+//! changes at slot 14, but the channel accumulator reads it twelve slots
+//! after the operator starts. Only S1 on channels 1 and 2 reaches the
+//! accumulator before slot 14. When switching to or from algorithm 7, the
+//! first changed sample from S1 alone is therefore **2, 3, 1, 2, 1, 2** for
+//! channels 1 through 6, counting the first sample after the write as
+//! sample 0.
 //!
-//! The F-number can reach more slots on the same sample when `$A0` lands
-//! without `$A4`. Envelope rate registers (AR, KS, D1R, D2R and RR) use
-//! TL's slot rule with the values written a sample earlier. A key-on that
+//! AM sensitivity (`$B4` bits 5–4) uses slot 8, like the F-number when
+//! `$A0` lands without `$A4`. Slots 0–7 (S1 on every channel and S3 on
+//! channels 1 and 2) use the previous value. Slots 8–23 use the new one.
+//!
+//! Envelope rate registers (AR, KS, D1R, D2R and RR) follow TL's slot
+//! rule with the values written a sample earlier. A key-on that
 //! reaches the envelope when `$50` is written still finds the old KS and AR
 //! on every slot, unless the write immediately preceded that key-on's `$28`
 //! on the same boundary. Then `$28` carries the new KS and AR to every slot.
@@ -115,9 +120,9 @@
 //! For the other rows in the table, compare S1 and S4 with channel 1.
 //! Channel 2 hears each write one sample later. Channels 3 and 5 hear a
 //! key-on one sample sooner and the other writes at the same time.
-//! Channel 4 hears a key-on and pan at the same time, and TL, MUL, the
-//! F-number, FB and envelope steps one sample later. Channel 6 follows
-//! channel 4 with one extra sample of pan delay.
+//! Channel 4 hears a key-on and pan at the same time, and TL, AM, AMS, DT,
+//! MUL, the F-number, FB and envelope steps one sample later. Channel 6
+//! follows channel 4 with one extra sample of pan delay.
 //!
 //! Envelope steps land on updates, every third sample: samples 2, 5, 8 and
 //! on, counted from reset. Within a sample the update comes before the key
