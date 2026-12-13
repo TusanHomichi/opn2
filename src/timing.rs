@@ -27,10 +27,12 @@
 //! within each group, so channel `c`'s S3 is slot `6 + c`. Each input has a
 //! first slot: a write landing on a sample boundary reaches the slots from
 //! there on within the sample, and the ones before it a sample later. The
-//! first slots ([`Input`]) are 6 for the key edges and most registers, so S1
-//! alone is late; 14 for TL, MUL and which operators the algorithm has
-//! modulate each one (see [`crate::channel`]); and 8 for the F-number from a lone
-//! `$A0`, 16 from an `$A0` written right after its `$A4`. That an `$A0`
+//! first slot for key edges and most registers is 6, so S1 alone is late.
+//! TL, MUL and the algorithm's modulator and carrier choices use slot 14.
+//! Modulator selection uses the operator slot. Carrier selection uses
+//! the accumulator slot, twelve slots later (see [`crate::channel`]).
+//! The F-number uses slot 8 for a lone `$A0`, or 16 for an `$A0`
+//! written right after its `$A4`. That an `$A0`
 //! lands later behind its `$A4` reads as the chip taking the two writes in
 //! turn, but only that pair was measured. This model gives every other
 //! write the first slot of its input whatever else was written with it.
@@ -86,8 +88,8 @@ pub(crate) enum Input {
     /// AR and D1R start at slot 14, a sample behind TL. A key-on
     /// immediately following an AR write can carry the AR sooner.
     AttackDecay,
-    /// TL, MUL and the algorithm's choice of each operator's modulators:
-    /// slot 14.
+    /// TL, MUL and algorithm routing change at slot 14. Check modulators
+    /// at the operator slot and carriers at the accumulator slot.
     Scale,
     /// The F-number and block from an `$A0` written without its `$A4`:
     /// slot 8.

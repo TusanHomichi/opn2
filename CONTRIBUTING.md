@@ -28,7 +28,15 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo test --locked --doc
-cargo doc --locked --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+```
+
+CI also renders a short note and verifies the source package from a
+clean checkout. Choose a new output path for the note each time.
+
+```sh
+cargo run --locked --offline --release --example tone -- tone.wav
+cargo package --locked --offline
 ```
 
 For a timing fix, use a small regression test that fails on the previous

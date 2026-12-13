@@ -6,6 +6,7 @@ rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/TusanHomichi/opn2"
 readme = "README.md"
+exclude = ["/.github/", "/.gitattributes", "/.gitignore"]
 description = "A dependency-free Rust emulator of the Yamaha YM2612 and YM3438 FM synthesizers"
 keywords = ["opn2", "ym2612", "ym3438", "fm", "synthesizer"]
 categories = ["multimedia::audio", "emulators"]
