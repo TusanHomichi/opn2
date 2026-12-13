@@ -72,23 +72,16 @@
 //!   key-ons on every slot. No measurement covers the CSM key: this model
 //!   takes it with the key edges, so a CSM key-on never meets registers S1
 //!   has not taken up yet.
-//! - The algorithm in `$B0` splits. Which operators modulate each one is
-//!   taken up as TL is, so S3, and S2 on channels 1 and 2, keep the old
-//!   algorithm's modulators for the sample it lands before, while the
-//!   carriers change at once. Black-box measurement: algorithm writes on
-//!   sounding notes, `$B1` on channel 5 from 5 to 1, 5 to 3 and 3 to 2 and
-//!   `$B0` on channel 4 from 3 to 5, each differed from the whole
-//!   algorithm taken at once on that one computed sample alone, heard a
-//!   sample later on channel 5 and two on channel 4. On the change from 5
-//!   to 1, muting S1 kept the difference and muting S2, S3 or S4 removed
-//!   it. S3's modulators alone taking the change late gives all of that:
-//!   old carriers, or every operator late, would keep S3's old carrier
-//!   term with S2 muted. That a single sample differed also puts channel
-//!   5's S2 (slot 16) at once, where 5 to 1 and 3 to 2 change its
-//!   modulators: late, its old output would reach S3 a sample on. So the
-//!   measured slots fix the change's first slot only between 11 and 16;
-//!   this model takes TL's 14, which leaves channel 6's S3 and S2 of
-//!   channels 1-4 unmeasured.
+//! - Operators sample the algorithm in `$B0` at two points. Modulation
+//!   uses TL's slot rule (first slot 14). S3 on every channel and S2 on
+//!   channels 1 and 2 still use the previous modulators for one sample.
+//!   The carrier decision uses the same rule when the operator reaches
+//!   the accumulator 12 slots later. Only S1 on channels 1 and 2 reaches it
+//!   before slot 14. It keeps its previous carrier bit for one sample when
+//!   switching into or out of algorithm 7. S4 is always a carrier.
+//!   Black-box runs covered all 64 algorithm pairs on all six channels
+//!   with feedback 0 and 7 in both chip modes. Additional switches with
+//!   S1 muted removed the difference. Soloing it preserved the timing.
 //! - `$28` key edges reach the envelopes through [`crate::key`]. A key-on
 //!   restarts the phase at 0, where the sine unit's output is below one 9-bit
 //!   step. That is why the first audible sample after a key-on is one later
@@ -209,8 +202,8 @@ pub(crate) struct Channel {
     /// The pitch from `$A0`/`$A4`.
     pub(crate) pitch: PitchRegisters,
     algorithm: u8,
-    /// `$B0`'s algorithm a sample ago, whose modulators the operators that
-    /// take [`Input::Scale`] late still use.
+    /// `$B0`'s algorithm a sample ago, used for modulators and carrier bits
+    /// whose slots are still before [`Input::Scale`]'s first slot.
     previous_algorithm: u8,
     /// FB as `$B0` last set it.
     feedback: u8,
@@ -352,6 +345,7 @@ impl Channel {
 
         let am = am_attenuation(lfo, self.ams);
         let modulators = self.modulators();
+        let carriers = self.carriers();
         let feedback = if at_once(0, Input::Control) {
             self.feedback
         } else {
@@ -391,22 +385,31 @@ impl Channel {
         self.previous_algorithm = self.algorithm;
         self.previous_extra_key = extra_key;
         self.pitch.end_boundary();
-        let computed = mix(current, CARRIERS[usize::from(self.algorithm)]);
+        let computed = mix(current, carriers);
         let level = self.latch.push(computed);
         self.panned.push(self.pan(level))
     }
 
-    /// Each operator's modulators this sample: from the algorithm as
-    /// written for the operators that take [`Input::Scale`] at once, and as
-    /// it was a sample ago for the rest.
+    /// Sample the routing register when the signal reaches a pipeline
+    /// stage. A slot past the end of this sample already sees the write.
+    fn algorithm_at(&self, slot: usize) -> usize {
+        usize::from(if Input::Scale.reaches_at_once(slot) {
+            self.algorithm
+        } else {
+            self.previous_algorithm
+        })
+    }
+
     fn modulators(&self) -> [u8; OPERATORS] {
         std::array::from_fn(|target| {
-            let algorithm = if Input::Scale.reaches_at_once(slot(self.index, target)) {
-                self.algorithm
-            } else {
-                self.previous_algorithm
-            };
-            MODULATORS[usize::from(algorithm)][target]
+            MODULATORS[self.algorithm_at(slot(self.index, target))][target]
+        })
+    }
+
+    fn carriers(&self) -> u8 {
+        (0..OPERATORS).fold(0, |carriers, op| {
+            let at_mixer = slot(self.index, op) + PIPELINE_SLOTS;
+            carriers | (CARRIERS[self.algorithm_at(at_mixer)] & (1 << op))
         })
     }
 
@@ -712,7 +715,7 @@ mod tests {
                 "channel {}",
                 index + 1
             );
-            assert_eq!(CARRIERS[usize::from(channel.algorithm)], S4);
+            assert_eq!(channel.carriers(), S4, "channel {}", index + 1);
             channel.clock(
                 [PitchRegisters::default(); OPERATORS],
                 LfoOutput::default(),
@@ -720,6 +723,46 @@ mod tests {
                 false,
             );
             assert_eq!(channel.modulators(), MODULATORS[1], "a sample on");
+            assert_eq!(channel.carriers(), CARRIERS[1], "a sample on");
+        }
+    }
+
+    #[test]
+    fn s1_carrier_bit_is_late_on_channels_1_and_2_alone() {
+        for index in 0..CHANNELS {
+            let s1_late = index < 2;
+            for (from, to, expected_now) in [
+                (0, 7, if s1_late { S2 | S3 | S4 } else { CARRIERS[7] }),
+                (7, 0, if s1_late { S1 | S4 } else { CARRIERS[0] }),
+            ] {
+                let mut channel = Channel::new(index);
+                channel.write_algorithm(from);
+                channel.clock(
+                    [PitchRegisters::default(); OPERATORS],
+                    LfoOutput::default(),
+                    None,
+                    false,
+                );
+                channel.write_algorithm(to);
+                assert_eq!(
+                    channel.carriers(),
+                    expected_now,
+                    "channel {} {from}->{to}",
+                    index + 1
+                );
+                channel.clock(
+                    [PitchRegisters::default(); OPERATORS],
+                    LfoOutput::default(),
+                    None,
+                    false,
+                );
+                assert_eq!(
+                    channel.carriers(),
+                    CARRIERS[usize::from(to)],
+                    "channel {} {from}->{to} a sample on",
+                    index + 1
+                );
+            }
         }
     }
 

@@ -396,3 +396,164 @@ fn an_algorithm_reaches_s3s_modulators_a_sample_late_and_the_carriers_at_once() 
         }
     }
 }
+
+/// One operator of `channel` sounding alone at `algorithm` and `feedback`,
+/// settled near a positive sine crest at full scale so a carrier-bit toggle
+/// always shows on the first sample it takes effect.
+fn solo_ready(channel: usize, algorithm: u8, feedback: u8, operator: usize) -> opn2::Opn2 {
+    let mut chip = common::chip();
+    common::set_algorithm(&mut chip, channel, algorithm, feedback);
+    for index in 0..4 {
+        let patch = if index == operator {
+            Operator::SINE
+        } else {
+            Operator::SILENT
+        };
+        common::set_operator(&mut chip, channel, index, patch);
+    }
+    common::set_pitch(&mut chip, channel, BLOCK, FNUM);
+    common::settle(&mut chip);
+    key(&mut chip, channel, 0xF);
+    render(&mut chip, 50);
+    chip
+}
+
+#[test]
+fn s1_carrier_bit_is_a_sample_late_on_channels_1_and_2() {
+    // An operator reaches the channel accumulator 12 slots after it starts,
+    // so its carrier bit takes `$B0` at `slot + 12 >= 14`. That leaves S1 on
+    // channels 1 and 2 (slots 0 and 1) one sample late in both directions
+    // and at every feedback depth, while S1 on channels 3-6 and S2/S3 on
+    // every channel switch at `HEARD[channel]`.
+    for (channel, &heard) in HEARD.iter().enumerate() {
+        let s1_expected = common::every_write(heard + usize::from(channel < 2));
+        for feedback in [0, 7] {
+            for other in 0..7u8 {
+                let to_7 = common::latencies_of(solo_ready(channel, other, feedback, 0), |chip| {
+                    common::set_algorithm(chip, channel, 7, feedback);
+                });
+                assert_eq!(
+                    to_7,
+                    s1_expected,
+                    "channel {} S1 {other}->7 FB {feedback}",
+                    channel + 1
+                );
+
+                let from_7 = common::latencies_of(solo_ready(channel, 7, feedback, 0), |chip| {
+                    common::set_algorithm(chip, channel, other, feedback);
+                });
+                assert_eq!(
+                    from_7,
+                    s1_expected,
+                    "channel {} S1 7->{other} FB {feedback}",
+                    channel + 1
+                );
+            }
+        }
+        // Simultaneous feedback + algorithm change keeps the same carrier
+        // cutoff, while a feedback-only change is late on every channel.
+        for (from, fb_from, to, fb_to) in [(0, 0, 7, 7), (0, 7, 7, 0), (7, 0, 0, 7), (7, 7, 0, 0)] {
+            let mixed = common::latencies_of(solo_ready(channel, from, fb_from, 0), |chip| {
+                common::set_algorithm(chip, channel, to, fb_to);
+            });
+            assert_eq!(
+                mixed,
+                s1_expected,
+                "channel {} S1 ({from},FB{fb_from})->({to},FB{fb_to})",
+                channel + 1
+            );
+        }
+        let fb_only = common::latencies_of(solo_ready(channel, 7, 0, 0), |chip| {
+            common::set_algorithm(chip, channel, 7, 7);
+        });
+        assert_eq!(
+            fb_only,
+            common::every_write(heard + 1),
+            "channel {} S1 feedback-only control",
+            channel + 1
+        );
+
+        // Controls: S2 and S3 carrier bits switch at once on every channel.
+        let at_once = common::every_write(heard);
+        for (operator, from, to) in [(1, 0, 4), (1, 4, 0), (2, 4, 5), (2, 5, 4)] {
+            let heard_ctrl = common::latencies_of(solo_ready(channel, from, 0, operator), |chip| {
+                common::set_algorithm(chip, channel, to, 0);
+            });
+            assert_eq!(
+                heard_ctrl,
+                at_once,
+                "channel {} S{} {from}->{to} control",
+                channel + 1,
+                operator + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_operator_switch_with_algorithm_7_keeps_s1s_old_carrier_bit_on_channels_1_and_2() {
+    // Compare a four-operator voice against its S1-muted twin across `2->7`
+    // and `7->0`. In both switches, S2/S3/S4 on the switch sample (`HEARD`)
+    // do not depend on S1's output: in `2->7`, S1 only modulated S4 (a
+    // same-sample link severed at once); in `7->0`, S3 keeps alg 7's
+    // unmodulated input on that sample and S4 sees S3 alone. So any
+    // difference at `HEARD` comes solely from whether S1 is a carrier on
+    // that sample.
+    let render_switch = |channel: usize, from: u8, to: u8, feedback: u8, mute_s1: bool| {
+        let mut chip = common::chip();
+        common::set_algorithm(&mut chip, channel, from, feedback);
+        for (operator, (multiple, level)) in [(1, 0x18), (2, 0x18), (3, 0x18), (1, 0x10)]
+            .into_iter()
+            .enumerate()
+        {
+            let level = if operator == 0 && mute_s1 {
+                0x7F
+            } else {
+                level
+            };
+            common::set_operator(
+                &mut chip,
+                channel,
+                operator,
+                Operator::SINE
+                    .with_multiple(multiple)
+                    .with_total_level(level),
+            );
+        }
+        common::set_pitch(&mut chip, channel, BLOCK, FNUM);
+        common::settle(&mut chip);
+        key(&mut chip, channel, 0xF);
+        render(&mut chip, 256);
+        common::set_algorithm(&mut chip, channel, to, feedback);
+        render(&mut chip, 8)
+    };
+
+    for (channel, &heard) in HEARD.iter().enumerate() {
+        let s1_late = channel < 2;
+        for feedback in [0, 7] {
+            let full_to_7 = render_switch(channel, 2, 7, feedback, false);
+            let muted_to_7 = render_switch(channel, 2, 7, feedback, true);
+            assert_eq!(
+                full_to_7[heard] == muted_to_7[heard],
+                s1_late,
+                "channel {} 2->7 FB {feedback} at switch sample",
+                channel + 1
+            );
+            assert_ne!(
+                full_to_7[heard + 1],
+                muted_to_7[heard + 1],
+                "channel {} 2->7 FB {feedback} a sample after switch",
+                channel + 1
+            );
+
+            let full_from_7 = render_switch(channel, 7, 0, feedback, false);
+            let muted_from_7 = render_switch(channel, 7, 0, feedback, true);
+            assert_eq!(
+                full_from_7[heard] != muted_from_7[heard],
+                s1_late,
+                "channel {} 7->0 FB {feedback} at switch sample",
+                channel + 1
+            );
+        }
+    }
+}

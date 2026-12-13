@@ -88,6 +88,7 @@
 //! | TL `$40` | 2 | 2 | 2 | 1 | the operator computation, then the FM output latch |
 //! | MUL `$30`, or `$A4` and `$A0` together | 3 | 3 | 3 | 2 | the phase step at the end of the sample, then the latch |
 //! | `$A4`, then `$A0` a sample later | 4 | 3 | 4 | 3 | the same from `$A4`, for a lone `$A0` |
+//! | S1 carrier switched by `$B0` | 2 | - | - | - | the accumulator, then the latch |
 //! | FB `$B0` | 2 | - | - | - | S1's one-sample delay, then the latch |
 //! | key-on `$28` | 5 | 4 | 4 | 4 | the key path, phase 0, then the latch |
 //! | key-off `$28` at RR 15 | 5, 7, 6 | 5, 4, 6 | 5, 4, 6 | 5, 4, 6 | the key path, the next envelope update, the latch |
