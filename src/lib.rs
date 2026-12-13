@@ -96,22 +96,28 @@
 //! Channel 6's DAC level, `$2A` and `$2B`, is heard at once, and its pan bits
 //! as channel 6's FM pan bits are, a sample later.
 //!
-//! The slot each operator computes in decides which inputs it takes up a
-//! sample late (see the `timing` module): S1 every one, S4 none, and S2 and
-//! S3 TL, MUL, the algorithm's choice of their modulators and the F-number
-//! on some channels, the F-number on more of
-//! them when its `$A0` lands right behind its `$A4`. AR and D1R use TL's
-//! slot rule with the values written a sample earlier. A key-on that
-//! reaches the envelope when AR is written still finds the old AR on
-//! every slot, unless the write immediately preceded that key-on's `$28`
-//! on the same boundary. Then `$28` carries the new AR to every slot.
-//! On S1 and S4, against channel 1, channel 2 hears every write a
-//! sample later. Channels 3 and 5
-//! hear a key-on a sample sooner and every other write the same. Channel 4
-//! hears a key-on the same, pan the same, and TL, MUL, the F-number, FB and
-//! envelope steps a sample later. Channel 6 is channel 4 with pan a sample
-//! later too. The `timing` module gives the three numbers per channel and
-//! the slot rule that produce all of this.
+//! Each operator reads its inputs at a particular slot. For TL, MUL and
+//! modulator selection, slots 0–13 use the previous value and slots 14–23
+//! use the new one. Carrier selection also changes at slot 14, but the
+//! channel accumulator reads it twelve slots after the operator starts.
+//! Only S1 on channels 1 and 2 reaches the accumulator before slot 14.
+//! When switching to or from algorithm 7, the first changed sample from
+//! S1 alone is therefore **2, 3, 1, 2, 1, 2** for channels 1 through 6,
+//! counting the first sample after the write as sample 0.
+//!
+//! The F-number can reach more slots on the same sample when `$A0` lands
+//! without `$A4`. AR and D1R use TL's slot rule with the values written a
+//! sample earlier. A key-on that reaches the envelope when AR is written
+//! still finds the old AR on every slot, unless the write immediately
+//! preceded that key-on's `$28` on the same boundary. Then `$28` carries
+//! the new AR to every slot.
+//!
+//! For the other rows in the table, compare S1 and S4 with channel 1.
+//! Channel 2 hears each write one sample later. Channels 3 and 5 hear a
+//! key-on one sample sooner and the other writes at the same time.
+//! Channel 4 hears a key-on and pan at the same time, and TL, MUL, the
+//! F-number, FB and envelope steps one sample later. Channel 6 follows
+//! channel 4 with one extra sample of pan delay.
 //!
 //! Envelope steps land on updates, every third sample: samples 2, 5, 8 and
 //! on, counted from reset. Within a sample the update comes before the key
