@@ -39,16 +39,21 @@
 //! written with it. DT shares MUL's slot-14 timing (measured across all 24
 //! slots with detune overflow and normal-pitch writes; an earlier small
 //! detune write at MUL 1 took many samples to cross a phase step and hid
-//! the split). SL and SSG remain on slot 6.
+//! the split). SSG remains on slot 6.
 //!
-//! All five envelope rate registers (AR, KS, D1R, D2R and RR) share a
-//! delay. Swept across all 24 slots, active-note changes to AR, KS (in
-//! attack, decay, sustain and release), D1R, D2R and RR all cross the same
-//! envelope updates and share the same 1-sample buffered line: slots 14
-//! and on take a write up on the sample after the boundary it lands on,
-//! and slots 0-13 a sample later still. Writes to D1R leave the AM enable
-//! bit in `$60` on the scale timing (slot 14), and writes to RR leave SL
-//! in `$80` on the control timing (slot 6).
+//! All five envelope rate registers (AR, KS, D1R, D2R and RR) and the
+//! sustain level (SL, `$80` bits 7–4) share a delay. Swept across all 24
+//! slots, active-note changes to AR, KS (in attack, decay, sustain and
+//! release), D1R, D2R, SL and RR all cross the same 1-sample buffered
+//! slot-14 line: slots 14 and on take a write up on the sample after the
+//! boundary it lands on, and slots 0–13 a sample later still. Writes to
+//! `$60` leave AM enable on the scale timing (slot 14), while both nibbles
+//! of `$80` (SL and RR) share the buffered rate line. Unlike `$50` (KS/AR),
+//! `$80` does not ride a same-boundary `$28` key-on; because phase turns do
+//! not chain (see [`crate::envelope`]), a fresh instant-attack key-on does
+//! not test SL until two samples after the key edge reaches the envelope
+//! (at least three samples after `$28`), past the buffered line's delay on
+//! every slot.
 //!
 //! The envelope generator's key code also lags the phase generator's pitch
 //! by one sample on every slot: one sample after [`Input::Pitch`] for a lone
@@ -98,10 +103,10 @@
 /// within the sample it lands before (see the module notes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
-    /// `$28` key edges, the CSM key, FB, SL and SSG. These control inputs
+    /// `$28` key edges, the CSM key, FB and SSG. These control inputs
     /// start at slot 6.
     Control,
-    /// AR, KS, D1R, D2R and RR start at slot 14, a sample behind TL. A
+    /// AR, KS, D1R, D2R, SL and RR start at slot 14, a sample behind TL. A
     /// key-on immediately following a `$50` write can carry KS and AR sooner.
     Rates,
     /// DT, MUL, TL, AM enable (`$60` bit 7) and algorithm routing change at

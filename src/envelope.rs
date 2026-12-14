@@ -28,55 +28,70 @@
 //!   an attack takes it over. This happens even between rate updates.
 //!   The external, aligned re-key probe in `tests/envelope_timing.rs`
 //!   distinguishes this from clamping on the step or at the next update.
-//! - Decay becomes sustain when the attenuation's top five bits equal SL's
-//!   five-bit level: SL itself, with SL 15 widened to 31, so its 3 dB steps
-//!   end at 93 dB. The transition is one-way and does not clamp.
-//! - That test is an equality, not a threshold (black-box measurement).
-//!   A decay steps at most 8 an update, 32 with SSG-EG, so from 0 it meets
-//!   every 32-step band and turns where a threshold would. An SL lowered
-//!   mid-decay to a band the attenuation has already passed is never met.
-//!   Measured on channel 1's S4, channel 4's S2 and channel 6's S1 and S3
-//!   after an AR 31 key-on at SL 15 and RR 15, with SL 1 written at each
-//!   of 12 consecutive samples once the attenuation was 64 or more: at
-//!   D1R 28 over D2R 8 the note was silent 300 samples later, with its
-//!   phase stopped and again at block 7, F-number 1024 and KS 3, and at
-//!   D1R 8 over D2R 28 at that pitch it still sounded. A threshold would
-//!   have handed each decay to D2R at once.
+//! - Decay becomes sustain when the attenuation's top six bits equal SL's
+//!   five-bit level shifted left by one (`att >> 4 == sustain_band << 1`),
+//!   with SL 15 widened to 31 so its 3 dB bands end at 93 dB. That matches
+//!   the lower 16-step half of each 32-step band (bit 4 clear). The
+//!   transition is one-way and does not clamp.
+//! - That test is an equality on the lower half-band, not a threshold
+//!   (black-box measurement). Plain decay steps at most 8 an update, so
+//!   from 0 it meets every 16-step lower half and turns where a threshold
+//!   would. An SL written mid-decay to a band the attenuation has passed,
+//!   or to the upper 16 steps (`bit 4` set) of its own band, is not met.
+//!   Measured across SL 0..=14 at +1 attenuation per update (D1R 24, key
+//!   code 0), decay turns to sustain across `SL * 32..=SL * 32 + 15` and
+//!   decays past `SL * 32 + 16..=SL * 32 + 31`; SL 15's upper half
+//!   (`0x3F0..=0x3FF`) overlaps the silence band (`0x3F0`), which clamps
+//!   non-attack levels to `0x3FF` on the next sample regardless. Because
+//!   SSG-EG multiplies decay steps by 4, alternating 16- and 32-step
+//!   SSG-EG decays (rates 58–59) can jump from `16` to `48` and skip SL 1's
+//!   lower half under this rule; that SSG-EG interaction is inferred from
+//!   the 6-bit comparison rather than directly measured.
 //! - Key-on and key-off act on whatever sample they reach the envelope,
 //!   not only on updates. They arrive from `$28` through [`crate::key`].
 //!
 //! Black-box measurement fixes the order within a sample (see
 //! [Timing](crate#timing)):
 //!
-//! 1. On an update sample, the update, unless a key-on edge arrives that
-//!    sample, or a key-off edge reaches an attack. A key-on keeps the
-//!    attenuation the sample found, so a release cut short by a re-key
-//!    steps only on the updates strictly between the two edges. A decay
-//!    already at SL turns to sustain in the update's place, stepping
-//!    neither D1R nor D2R. On any other sample, an attack at 0 turns to
-//!    decay.
-//! 2. The key edges.
-//! 3. On an update sample, the turns, chained: an attack at 0 turns to
-//!    decay, and a decay at SL on to sustain.
+//! 1. Silence-band clamp on the level carried into the sample: outside
+//!    attack and without a key-on edge, attenuation `>= 0x3F0` becomes
+//!    `0x3FF`.
+//! 2. At most one phase turn on the state carried into the sample, on
+//!    update and non-update samples alike: an attack at 0 turns to decay,
+//!    else a decay matching SL turns to sustain. Turns do not chain within
+//!    one sample, and a turn replaces any rate update on that sample.
+//! 3. Otherwise, on an update sample, the rate update steps the
+//!    attenuation, unless dropped by a key-on edge or by a key-off edge
+//!    reaching an attack. A key-on keeps the attenuation the sample found,
+//!    so a release cut short by a re-key steps only on the updates strictly
+//!    between the two edges.
+//! 4. The key edges.
 //!
 //! A key-off on an update sample therefore misses that update's release
-//! step. From decay or sustain it keeps the sample's D1R or D2R step, and
-//! from attack it takes no step at all: the attack's step needs the key
-//! held, and the release's waits for the edge. Black-box measurement finds
-//! both. Key-offs landing at each place in the update cycle on decaying and
-//! sustaining notes, at RR 0 and RR 15, keep that sample's step. A
-//! key-off reaching channel 5's S1 while its attack ran at rate 53 changed
-//! the output, against an attack step before the release, only when it
-//! reached the envelope on an update sample; delayed a sample or two, the
-//! same stream matched it exactly. An AR 31
-//! key-on reaches 0 at once and turns to decay on the next sample, or at
-//! once on an update sample, so its first decay step comes at the first
-//! update at least two samples on. At SL 0 it never takes a decay step, and
-//! its first sustain step comes at the second update from its key edge,
-//! counting an update on the edge's own sample: the turn to sustain takes
-//! the first. Measured on channel 1's S4, channel 4's S2 and channel 6's
-//! S3, the first D2R step is heard at exactly those updates for every D2R
-//! from 8 to 31 and at all three places in the update cycle.
+//! step. From decay (when not at SL) or sustain it keeps the sample's D1R
+//! or D2R step, and from attack it takes no step at all: the attack's step
+//! needs the key held, and the release's waits for the edge. Black-box
+//! measurement finds both. Key-offs landing at each place in the update
+//! cycle on decaying and sustaining notes, at RR 0 and RR 15, keep that
+//! sample's step. A key-off reaching channel 5's S1 while its attack ran
+//! at rate 53 changed the output, against an attack step before the
+//! release, only when it reached the envelope on an update sample; delayed
+//! a sample or two, the same stream matched it exactly.
+//!
+//! An AR 31 key-on reaching the envelope on sample `K` leaves attack at 0
+//! on `K`, turns attack to decay on `K + 1`, and at SL 0 turns decay to
+//! sustain on `K + 2` (replacing any update on `K + 1` or `K + 2`). Its
+//! first decay step therefore comes at the first update at least two
+//! samples after `K`. At SL 0 it never takes a decay step, and its first
+//! sustain step still comes at the second update from `K`, counting one on
+//! `K` itself: measured on channel 1's S4, channel 4's S2 and channel 6's
+//! S3, the first D2R step is heard at those exact updates for every D2R
+//! from 8 to 31 and at all three places in the update cycle. Sweeping SL
+//! writes across all 24 slots separates this from chained post-key turns:
+//! an SL 1→15 write arriving the sample after an update enters band 1
+//! prevents the turn to sustain, an SL 15→1 write arriving on a non-update
+//! sample lets D2R step on the immediately following update, and an
+//! SL 0→15 write arriving by `K + 2` keeps an instant-attack note decaying.
 //!
 //! SSG-EG (`$90` bit 3; bits 2-0 are ATT, ALT and HOLD) is in [`crate::ssg`].
 
@@ -85,6 +100,10 @@ use crate::tables::{MAX_ATTENUATION, eg_increment};
 /// The attenuation bits below SL's five-bit level: each band is 32 steps,
 /// 3 dB.
 const SUSTAIN_BAND_SHIFT: u32 = 5;
+/// The sustain comparison checks the top six attenuation bits against
+/// `sustain_band << 1` (the lower 16-step half of the 32-step band, bit 4
+/// clear).
+const SUSTAIN_COMPARE_SHIFT: u32 = 4;
 const SILENCE_BAND: u16 = 0x3F0;
 
 /// The four ADSR phases.
@@ -196,11 +215,16 @@ impl Envelope {
         self.phase = Phase::Release;
     }
 
-    /// A sample's envelope work before its key edges. On an update sample,
-    /// when `eg_counter` numbers it, the update, which the key `edges`
-    /// arriving this sample drop when one is a key-on, or a key-off to an
-    /// attack. On any other sample, the turn from an attack that has
-    /// reached 0 to decay.
+    /// A sample's envelope work before its key edges. On every sample:
+    ///
+    /// 1. Silence-band clamp for non-attack levels `>= 0x3F0` unless a key-on
+    ///    arrives.
+    /// 2. At most one phase turn on the state entering this sample: an attack
+    ///    at 0 turns to decay, else a decay at SL turns to sustain. A turn
+    ///    replaces any rate step on that sample.
+    /// 3. Otherwise, on an update sample (`eg_counter` is `Some`) unless
+    ///    dropped by a key-on or by a key-off reaching an attack, the rate
+    ///    update steps the attenuation.
     pub(crate) fn before_keys(
         &mut self,
         registers: &EnvelopeRegisters,
@@ -213,25 +237,21 @@ impl Envelope {
         if !edges.on && self.phase != Phase::Attack && self.attenuation >= SILENCE_BAND {
             self.attenuation = MAX_ATTENUATION;
         }
+        if self.phase == Phase::Attack && self.attenuation == 0 {
+            self.phase = Phase::Decay;
+            return;
+        }
+        if self.reached_sustain(registers) {
+            self.phase = Phase::Sustain;
+            return;
+        }
         let dropped = edges.on || (edges.off && self.phase == Phase::Attack);
-        match eg_counter {
-            Some(counter) if !dropped => self.update(registers, key_code, counter),
-            Some(_) => {}
-            None => self.turn(registers, false),
+        if let Some(counter) = eg_counter.filter(|_| !dropped) {
+            self.update(registers, key_code, counter);
         }
     }
 
-    /// A sample's envelope work after its key edges: on an update sample,
-    /// the turns, chained, so an attack that has reached 0, the key-on's
-    /// own instant attack included, goes on to sustain at once at SL 0.
-    pub(crate) fn after_keys(&mut self, registers: &EnvelopeRegisters, on_update: bool) {
-        if on_update {
-            self.turn(registers, true);
-        }
-    }
-
-    /// One sample with no key edge: [`Envelope::before_keys`], then
-    /// [`Envelope::after_keys`].
+    /// One sample with no key edge.
     #[cfg(test)]
     pub(crate) fn clock(
         &mut self,
@@ -240,35 +260,18 @@ impl Envelope {
         eg_counter: Option<u16>,
     ) {
         self.before_keys(registers, key_code, eg_counter, KeyEdges::default());
-        self.after_keys(registers, eg_counter.is_some());
     }
 
-    /// The phase changes the level calls for. An attack at 0 turns to
-    /// decay on any sample. A decay at SL turns to sustain only on an
-    /// update sample, `on_update`, chained after the turn from attack.
-    fn turn(&mut self, registers: &EnvelopeRegisters, on_update: bool) {
-        if self.phase == Phase::Attack && self.attenuation == 0 {
-            self.phase = Phase::Decay;
-        }
-        if on_update && self.reached_sustain(registers) {
-            self.phase = Phase::Sustain;
-        }
-    }
-
-    /// Whether a decay is at its sustain level: in SL's band, not past it.
+    /// Whether a decay is at its sustain level: in the lower 16 steps of
+    /// SL's 32-step band (top six bits equal `sustain_band << 1`, bit 4 clear).
     fn reached_sustain(&self, registers: &EnvelopeRegisters) -> bool {
         self.phase == Phase::Decay
-            && self.attenuation >> SUSTAIN_BAND_SHIFT == registers.sustain_band()
+            && self.attenuation >> SUSTAIN_COMPARE_SHIFT == registers.sustain_band() << 1
     }
 
     /// One envelope update, numbered `counter` by the global update counter:
-    /// the step the phase's rate takes. A decay at SL turns to sustain
-    /// instead, and takes no step.
+    /// the step the phase's rate takes.
     fn update(&mut self, registers: &EnvelopeRegisters, key_code: u8, counter: u16) {
-        if self.reached_sustain(registers) {
-            self.phase = Phase::Sustain;
-            return;
-        }
         let rate = registers.rate(self.phase, key_code);
         let step = eg_increment(rate, counter);
         if step == 0 {
@@ -415,6 +418,7 @@ mod tests {
                     let mut counter = 1;
                     loop {
                         envelope.clock(&registers, 3, Some(counter));
+                        envelope.clock(&registers, 3, None);
                         counter = (counter + 1) & EG_COUNTER_MASK;
                         if envelope.phase != Phase::Decay {
                             break;
@@ -540,6 +544,8 @@ mod tests {
                         "rate {rate}, update {counter}, from {attenuation}"
                     );
                     if attenuation == 0 {
+                        assert_eq!(envelope.phase, Phase::Decay, "rate {rate}");
+                        envelope.clock(&registers, key_code, None);
                         assert_eq!(envelope.phase, Phase::Sustain, "rate {rate}");
                     }
                 }
@@ -590,10 +596,9 @@ mod tests {
     }
 
     #[test]
-    fn a_decay_at_sustain_level_turns_on_an_update_without_a_step() {
-        // An attack that ends between updates turns to decay at once but
-        // to sustain only with the next update, which steps neither D1R
-        // nor D2R. On an update sample the two turns chain.
+    fn phase_turns_are_non_chained_and_run_on_non_update_samples_too() {
+        // Each sample runs at most one turn (before any rate step), on
+        // update and non-update samples alike.
         let registers = EnvelopeRegisters {
             decay_rate: 31,
             sustain_rate: 31,
@@ -603,19 +608,24 @@ mod tests {
         envelope.key_on(&registers, 0);
         envelope.clock(&registers, 0, None);
         assert_eq!((envelope.phase, envelope.attenuation), (Phase::Decay, 0));
-        envelope.clock(&registers, 0, Some(0));
+        envelope.clock(&registers, 0, None);
         assert_eq!((envelope.phase, envelope.attenuation), (Phase::Sustain, 0));
         envelope.clock(&registers, 0, Some(1));
         assert_eq!(envelope.attenuation, 8, "sustain steps from the next");
 
+        // On update samples, turns still do not chain and replace the update.
         let mut envelope = Envelope::default();
         envelope.key_on(&registers, 0);
         envelope.clock(&registers, 0, Some(0));
+        assert_eq!((envelope.phase, envelope.attenuation), (Phase::Decay, 0));
+        envelope.clock(&registers, 0, Some(1));
         assert_eq!((envelope.phase, envelope.attenuation), (Phase::Sustain, 0));
+        envelope.clock(&registers, 0, Some(2));
+        assert_eq!(envelope.attenuation, 8);
     }
 
     #[test]
-    fn a_decay_reaching_sustain_level_on_an_update_turns_after_its_step() {
+    fn a_decay_reaching_sustain_level_on_an_update_turns_on_the_next_sample() {
         let registers = EnvelopeRegisters {
             decay_rate: 31,
             sustain_rate: 31,
@@ -628,6 +638,8 @@ mod tests {
             ssg_toggled: false,
         };
         envelope.clock(&registers, 0, Some(0));
+        assert_eq!((envelope.phase, envelope.attenuation), (Phase::Decay, 32));
+        envelope.clock(&registers, 0, None);
         assert_eq!((envelope.phase, envelope.attenuation), (Phase::Sustain, 32));
         envelope.clock(&registers, 0, Some(1));
         assert_eq!(envelope.attenuation, 40, "sustain steps on the next");
@@ -653,7 +665,6 @@ mod tests {
                     if on {
                         envelope.key_on(&regs, 0);
                     }
-                    envelope.after_keys(&regs, false);
                     let silent = level >= 1008 && phase != Phase::Attack && !on;
                     let want = if silent { MAX_ATTENUATION } else { level };
                     assert_eq!(envelope.attenuation, want, "{phase:?} at {level}, on={on}");
@@ -687,7 +698,6 @@ mod tests {
             },
         );
         early.key_on(&regs, 0);
-        early.after_keys(&regs, false);
         assert_eq!(early.attenuation, 1008);
         early.clock(&regs, 0, None);
         assert_eq!(early.attenuation, 1008, "a slow attack keeps the level");
@@ -710,7 +720,7 @@ mod tests {
             ssg_toggled: false,
         };
         let count = updates_until(&mut envelope, &registers, 0, |e| e.phase == Phase::Sustain);
-        assert_eq!((count, envelope.attenuation), (124, 992));
+        assert_eq!((count, envelope.attenuation), (125, 992));
         envelope.clock(&registers, 0, Some(124));
         assert_eq!(envelope.attenuation, 1000);
         envelope.clock(&registers, 0, Some(125));
@@ -765,5 +775,130 @@ mod tests {
         assert_eq!(total_attenuation(0, 1, true, 100), 108);
         assert_eq!(total_attenuation(0, 127, true, 0), 1016);
         assert_eq!(total_attenuation(500, 127, true, 126), MAX_ATTENUATION);
+    }
+
+    #[test]
+    fn sustain_comparison_matches_only_the_lower_half_of_each_sl_band() {
+        for sustain_level in 0..16u8 {
+            let registers = EnvelopeRegisters {
+                sustain_level,
+                ..registers()
+            };
+            let base = registers.sustain_band() << SUSTAIN_BAND_SHIFT;
+            for offset in 0..32u16 {
+                let envelope = Envelope {
+                    phase: Phase::Decay,
+                    attenuation: base + offset,
+                    ssg_toggled: false,
+                };
+                assert_eq!(
+                    envelope.reached_sustain(&registers),
+                    offset < 16,
+                    "SL {sustain_level} offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_off_on_update_skips_d1r_in_sustain_lower_half_but_steps_in_upper_half() {
+        // At SL 1, band 1 is 32..=63: lower half 32..=47 matches SL and turns
+        // Decay -> Sustain instead of stepping D1R before key-off; upper half
+        // 48..=63 does not match SL, so D1R steps before key-off enters Release.
+        let regs = EnvelopeRegisters {
+            decay_rate: 31,
+            sustain_level: 1,
+            release_rate: 0,
+            ..registers()
+        };
+        let key_off = KeyEdges {
+            on: false,
+            off: true,
+        };
+        for (start, expected_att) in [(32, 32), (47, 47), (48, 56), (63, 71)] {
+            let mut env = Envelope {
+                phase: Phase::Decay,
+                attenuation: start,
+                ssg_toggled: false,
+            };
+            env.before_keys(&regs, 0, Some(0), key_off);
+            env.key_off(&regs);
+            assert_eq!(
+                (env.phase, env.attenuation),
+                (Phase::Release, expected_att),
+                "start attenuation {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssg_fast_alternating_steps_can_skip_a_sustain_lower_half_band() {
+        // Inferred consequence of the 6-bit comparison `att >> 4 == band << 1`:
+        // D1R 29 at key code 0 is rate 58 (pattern [8, 4, 8, 4, ...]), whose
+        // 4x SSG-EG steps are [32, 16, 32, 16, ...]. Starting on an odd
+        // update steps 0 -> 16 -> 48, skipping SL 1's lower half (32..=47).
+        // Starting on an even update steps 0 -> 32 and catches SL 1.
+        let ssg_regs = EnvelopeRegisters {
+            decay_rate: 29,
+            sustain_rate: 0,
+            sustain_level: 1,
+            ssg: 0x09,
+            ..registers()
+        };
+        let mut odd = Envelope {
+            phase: Phase::Decay,
+            attenuation: 0,
+            ssg_toggled: false,
+        };
+        odd.clock(&ssg_regs, 0, Some(1));
+        assert_eq!(odd.attenuation, 16);
+        odd.clock(&ssg_regs, 0, None);
+        odd.clock(&ssg_regs, 0, Some(2));
+        assert_eq!(odd.attenuation, 48);
+        odd.clock(&ssg_regs, 0, None);
+        assert_eq!(odd.phase, Phase::Decay, "48 is in SL 1's upper half");
+
+        let mut even = Envelope {
+            phase: Phase::Decay,
+            attenuation: 0,
+            ssg_toggled: false,
+        };
+        even.clock(&ssg_regs, 0, Some(0));
+        assert_eq!(even.attenuation, 32);
+        even.clock(&ssg_regs, 0, None);
+        assert_eq!(even.phase, Phase::Sustain, "32 is in SL 1's lower half");
+    }
+
+    #[test]
+    fn ssg_loop_restart_at_sl_0_consumes_next_update_for_sustain_turn() {
+        // An SSG-EG loop restart on U+1 enters Attack(0) without chaining into
+        // before_keys on U+1: Attack -> Decay runs on U+2 (non-update), Decay ->
+        // Sustain runs on U+3 (replacing that update), and D2R steps on U+6.
+        let regs = EnvelopeRegisters {
+            attack_rate: 31,
+            decay_rate: 24,
+            sustain_rate: 31,
+            sustain_level: 0,
+            ssg: 0x08,
+            ..registers()
+        };
+        let mut env = Envelope {
+            phase: Phase::Decay,
+            attenuation: 0x200,
+            ssg_toggled: false,
+        };
+        // U+1: SSG-EG restarts into Attack(0); before_keys is skipped on this sample.
+        let ssg = crate::ssg::step(&mut env, &regs, 0);
+        assert_eq!(ssg, crate::ssg::Step::RestartEnvelopeAndPhase);
+        assert_eq!((env.phase, env.attenuation), (Phase::Attack, 0));
+        // U+2 (non-update): Attack -> Decay.
+        env.clock(&regs, 0, None);
+        assert_eq!((env.phase, env.attenuation), (Phase::Decay, 0));
+        // U+3 (update): Decay -> Sustain at SL 0, replacing the update.
+        env.clock(&regs, 0, Some(1));
+        assert_eq!((env.phase, env.attenuation), (Phase::Sustain, 0));
+        // U+6 (next update): first SSG-EG 4x D2R 31 step.
+        env.clock(&regs, 0, Some(2));
+        assert_eq!(env.attenuation, 32, "SSG-EG 4x D2R 31 step on U+6");
     }
 }

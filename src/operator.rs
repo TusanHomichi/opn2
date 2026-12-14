@@ -21,6 +21,7 @@
 use crate::envelope::{Envelope, EnvelopeRegisters, KeyEdges, total_attenuation};
 use crate::key::{AttackWrite, KeyInput};
 use crate::phase::{self, Pitch};
+use crate::ssg;
 use crate::tables::ROMS;
 use crate::timing::Input;
 
@@ -50,8 +51,9 @@ pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
 }
 
 /// The envelope registers taken up through [`Input::Control`] and
-/// [`Input::Rates`]: the rate registers (KS, AR, D1R, D2R and RR) have
-/// their own timing within this group (see [`Operator::take_up`]).
+/// [`Input::Rates`]: the rate registers and sustain level (KS, AR, D1R,
+/// D2R, SL and RR) have their own buffered timing within this group (see
+/// [`Operator::take_up`]), leaving SSG on [`Input::Control`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControlRegisters {
     pub(crate) envelope: EnvelopeRegisters,
@@ -110,14 +112,15 @@ impl OperatorRegisters {
     }
 }
 
-/// Envelope rate registers at the end of the previous sample, taken up
-/// together on [`Input::Rates`].
+/// Envelope rate registers and sustain level at the end of the previous
+/// sample, taken up together on [`Input::Rates`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RateLine {
     key_scale: u8,
     attack_rate: u8,
     decay_rate: u8,
     sustain_rate: u8,
+    sustain_level: u8,
     release_rate: u8,
 }
 
@@ -128,6 +131,7 @@ impl RateLine {
             attack_rate: envelope.attack_rate,
             decay_rate: envelope.decay_rate,
             sustain_rate: envelope.sustain_rate,
+            sustain_level: envelope.sustain_level,
             release_rate: envelope.release_rate,
         }
     }
@@ -137,6 +141,7 @@ impl RateLine {
         envelope.attack_rate = self.attack_rate;
         envelope.decay_rate = self.decay_rate;
         envelope.sustain_rate = self.sustain_rate;
+        envelope.sustain_level = self.sustain_level;
         envelope.release_rate = self.release_rate;
     }
 }
@@ -151,8 +156,9 @@ pub(crate) struct Operator {
     /// (see [`crate::channel`]).
     registers: OperatorRegisters,
     pub(crate) envelope: Envelope,
-    /// Rate registers at the end of the previous sample, taken up together
-    /// on [`Input::Rates`]. Only `$50` (KS and AR) can ride a key edge.
+    /// Rate registers and sustain level at the end of the previous sample,
+    /// taken up together on [`Input::Rates`]. Only `$50` (KS and AR) can
+    /// ride a key edge.
     rate_line: RateLine,
     /// The 20-bit phase counter.
     phase: u32,
@@ -170,8 +176,8 @@ impl Operator {
     }
 
     /// Starts computing with the registers of the inputs `taken` picks: as
-    /// last written, with envelope rate registers (KS, AR, D1R, D2R, RR)
-    /// from a sample earlier.
+    /// last written, with envelope rate registers and sustain level (KS, AR,
+    /// D1R, D2R, SL, RR) from a sample earlier.
     pub(crate) fn take_up(&mut self, taken: impl Fn(Input) -> bool) {
         if taken(Input::Control) {
             let current = RateLine::from_envelope(self.registers.control.envelope);
@@ -213,17 +219,15 @@ impl Operator {
         self.end_sample();
     }
 
-    /// The per-sample envelope work, in hardware order: the SSG-EG step, the
-    /// envelope update when `eg_counter` says this sample is an envelope
-    /// tick, then the key edges arriving this sample. A key-off that arrives
-    /// on an update sample therefore waits for the next update, as
-    /// black-box measurement of key-off finds, and a key-on edge drops its
-    /// sample's update, as measurement of short re-keys finds, as does a
-    /// key-off reaching an attack (see [`crate::envelope`] and
-    /// [Timing](crate#timing)). A key-on starts with the KS, AR and key code
-    /// its `$28` carries, if any (see [`crate::timing`]). `extra_key` holds the
-    /// key on for this sample on top of `$28`; CSM uses it. A key-on edge
-    /// restarts the phase counter.
+    /// An SSG-EG loop restart, a phase change and an attenuation update
+    /// each consume a separate sample. Restarts and phase changes can
+    /// occur between updates. Key edges then take effect, so a release
+    /// starts stepping at the next update. A key-on, or a key-off during
+    /// attack, suppresses the current update (see [`crate::envelope`]).
+    ///
+    /// A key-on resets the phase and uses any KS, AR and key code carried
+    /// by `$28` (see [`crate::timing`]). CSM holds the operator keyed on
+    /// for the whole sample via `extra_key`.
     pub(crate) fn clock_envelope(
         &mut self,
         keys: KeyInput,
@@ -232,14 +236,16 @@ impl Operator {
         eg_counter: Option<u16>,
     ) {
         let registers = self.registers.control.envelope;
-        if crate::ssg::step(&mut self.envelope, &registers, key_code) {
-            self.phase = 0;
-        }
         let states = keys.edges.states().chain([keys.level]);
         let states = states.map(|state| state || extra_key);
         let edges = self.key_edges(states.clone());
-        self.envelope
-            .before_keys(&registers, key_code, eg_counter, edges);
+        match ssg::step(&mut self.envelope, &registers, key_code) {
+            ssg::Step::Advance => self
+                .envelope
+                .before_keys(&registers, key_code, eg_counter, edges),
+            ssg::Step::RestartEnvelope => {}
+            ssg::Step::RestartEnvelopeAndPhase => self.phase = 0,
+        }
         if let Some(attack) = keys.attack.filter(|_| edges.on) {
             self.registers.control.envelope.key_scale = attack.key_scale;
             self.registers.control.envelope.attack_rate = attack.attack_rate;
@@ -248,7 +254,6 @@ impl Operator {
         for state in states {
             self.set_key(state, key_on_code);
         }
-        self.envelope.after_keys(&registers, eg_counter.is_some());
     }
 
     /// The edges the key states, applied in order, make.
@@ -472,30 +477,41 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_rate_writes_buffer_ks_d2r_and_rr_and_leave_sl_on_control() {
+    fn consecutive_rate_writes_buffer_ks_d2r_sl_and_rr_and_leave_ssg_on_control() {
         let mut op = Operator::default();
         op.write(0x5, 10); // KS 0, AR 10
         op.write(0x7, 4);
         op.write(0x8, (15 << 4) | 2);
+        op.write(0x9, 0x08);
         op.take_up_all();
-        for (ks, d2r, sl, rr, prev_ks, prev_d2r, prev_rr) in [
-            (3, 28, 2, 15, 0, 4, 2),
-            (1, 12, 7, 6, 3, 28, 15),
-            (2, 24, 0, 11, 1, 12, 6),
+        for (ks, d2r, sl, rr, ssg, prev_ks, prev_d2r, prev_sl, prev_rr) in [
+            (3, 28, 2, 15, 0x0A, 0, 4, 15, 2),
+            (1, 12, 7, 6, 0x0C, 3, 28, 2, 15),
+            (2, 24, 0, 11, 0x09, 1, 12, 7, 6),
         ] {
+            let before_sl = op.registers.control.envelope.sustain_level;
+            let before_rr = op.registers.control.envelope.release_rate;
             op.write(0x5, (ks << 6) | 10);
             op.write(0x7, d2r);
             op.write(0x8, (sl << 4) | rr);
+            op.write(0x9, ssg);
             op.take_up(|input| input == Input::Control);
-            assert_eq!(op.registers.control.envelope.sustain_level, sl);
+            assert_eq!(op.registers.control.envelope.ssg, ssg);
+            assert_eq!(
+                op.registers.control.envelope.sustain_level, before_sl,
+                "SL waits for buffered Input::Rates with RR"
+            );
+            assert_eq!(op.registers.control.envelope.release_rate, before_rr);
             op.end_sample();
             assert_eq!(op.registers.control.envelope.key_scale, prev_ks);
             assert_eq!(op.registers.control.envelope.sustain_rate, prev_d2r);
+            assert_eq!(op.registers.control.envelope.sustain_level, prev_sl);
             assert_eq!(op.registers.control.envelope.release_rate, prev_rr);
         }
         op.end_sample();
         assert_eq!(op.registers.control.envelope.key_scale, 2);
         assert_eq!(op.registers.control.envelope.sustain_rate, 24);
+        assert_eq!(op.registers.control.envelope.sustain_level, 0);
         assert_eq!(op.registers.control.envelope.release_rate, 11);
     }
 
@@ -570,11 +586,11 @@ mod tests {
     }
 
     #[test]
-    fn an_ar_31_note_turns_to_decay_after_its_key_on_or_with_its_update() {
+    fn an_ar_31_note_turns_to_decay_on_the_sample_after_its_key_on() {
         // D1R 31 decays 8 steps an update, SL 15 keeps it decaying, and
-        // updates come every third sample. A key-on between updates turns
-        // to decay on the next sample. A key-on on an update sample drops
-        // that update but turns at once, after its edge.
+        // updates come every third sample. Turns run before key edges on
+        // every sample, so an AR 31 key-on stays in attack on its key-on
+        // sample (even on an update sample) and turns to decay on the next.
         use crate::envelope::Phase;
         let key_on = KeyInput::edges(crate::key::Edges::One(true), true);
         let held = KeyInput::held(true);
@@ -606,11 +622,52 @@ mod tests {
                 (held, Some(1))
             ]),
             [
-                (Phase::Decay, 0),
+                (Phase::Attack, 0),
                 (Phase::Decay, 0),
                 (Phase::Decay, 0),
                 (Phase::Decay, 8)
             ]
+        );
+    }
+
+    #[test]
+    fn ssg_eg_loop_restart_does_not_chain_into_decay_or_step_on_its_sample() {
+        use crate::envelope::Phase;
+        let held = KeyInput::held(true);
+        let mut operator = Operator::default();
+        operator.write(0x5, 0x1F); // AR 31
+        operator.write(0x6, 0x1F); // D1R 31
+        operator.write(0x7, 0x1F); // D2R 31
+        operator.write(0x8, 0x0F); // SL 0, RR 15
+        operator.write(0x9, 0x08); // SSG-EG repeating decay
+        operator.take_up_all();
+        operator.clock_envelope(held, false, 0, None);
+        operator.envelope.phase = Phase::Sustain;
+        operator.envelope.attenuation = 0x200;
+
+        // Restart sample (non-update): enters Attack at 0, does not chain to Decay.
+        operator.clock_envelope(held, false, 0, None);
+        assert_eq!(
+            (operator.envelope.phase, operator.envelope.attenuation),
+            (Phase::Attack, 0)
+        );
+        // Next sample (non-update): Attack -> Decay.
+        operator.clock_envelope(held, false, 0, None);
+        assert_eq!(
+            (operator.envelope.phase, operator.envelope.attenuation),
+            (Phase::Decay, 0)
+        );
+        // Next sample (update): Decay -> Sustain at SL 0, replacing the update.
+        operator.clock_envelope(held, false, 0, Some(1));
+        assert_eq!(
+            (operator.envelope.phase, operator.envelope.attenuation),
+            (Phase::Sustain, 0)
+        );
+        // Following update: first D2R step (+32 under SSG-EG).
+        operator.clock_envelope(held, false, 0, Some(2));
+        assert_eq!(
+            (operator.envelope.phase, operator.envelope.attenuation),
+            (Phase::Sustain, 32)
         );
     }
 

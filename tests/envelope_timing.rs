@@ -586,9 +586,10 @@ const FIRST_SUSTAIN_STEP: [(u8, [usize; 3], [usize; 3]); 7] = [
 
 #[test]
 fn an_instant_attack_at_sl_0_takes_its_first_d2r_step_at_the_second_update() {
-    // The turn to sustain takes an update of its own, so whatever D1R, the
-    // first D2R step comes with the second update from the key edge,
-    // counting one on the edge's own sample.
+    // Attack turns to decay on K + 1 and decay to sustain on K + 2, replacing
+    // any update on either sample, so whatever D1R, the first D2R step comes
+    // with the second update from the key edge, counting one on the edge's
+    // own sample.
     for (channel, operator, column) in [(0, 3, 0), (3, 1, 1), (5, 2, 1)] {
         for attack_rate in [30, 31] {
             for (sustain_rate, first_steps) in

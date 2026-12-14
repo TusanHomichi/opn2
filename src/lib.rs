@@ -113,8 +113,8 @@
 //! The envelope generator sees the pitch's key code one sample after the
 //! phase generator hears the pitch.
 //!
-//! Envelope rate registers (AR, KS, D1R, D2R and RR) follow TL's slot
-//! rule with the values written a sample earlier. A key-on that
+//! Envelope rates (AR, KS, D1R, D2R and RR) and sustain level (SL) follow
+//! TL's slot rule with values written a sample earlier. A key-on that
 //! reaches the envelope when `$50` or a paired pitch is written still finds
 //! the old KS, AR and key code on every slot, unless the write immediately
 //! preceded that key-on's `$28` on the same boundary. Then `$28` carries
@@ -128,39 +128,43 @@
 //! follows channel 4 with one extra sample of pan delay.
 //!
 //! Envelope steps land on updates, every third sample: samples 2, 5, 8 and
-//! on, counted from reset. Within a sample the update comes before the key
-//! edges arriving that sample, and the envelope's turns from attack to decay
-//! and from decay to sustain come after them on an update sample (see the
-//! `envelope` module for the turns between updates). The key-off row was measured
-//! with writes before samples 4000, 4001 and 4002 from reset, one sample past
-//! a multiple of 3 and the two after, and its three latencies on S2-S4 fix
-//! both the cycle's place after reset and that order: no other place or
-//! order gives all three. The same cycle and order give every other key-off
-//! measured, on S1 and on the other channels' types, and the slow rates'
-//! first steps fall on the measured updates of the global counter: D1R 16
-//! heard 11, 10 and 9 samples after those three writes, D1R 13 83, 82 and 81,
-//! RR 7 11, 10 and 9, and RR 3 227, 226 and 225. After an AR 31 key-on, the
-//! envelope turns to decay on the next sample, or at once on an update
-//! sample, so the first decay step comes with the first update at least two
-//! samples after the key-on reaches the envelope. The counter's overflow,
-//! which skips 0, brings every slow step 3 samples sooner each 12,285
-//! samples from the first, 12,288 samples after reset (see the `tables`
-//! module). At D1R 24 on key code 16 that step is heard 6, 7 and 7 samples
-//! after a key-on written before those three samples, which also fixes the
-//! phase of the fast rates' step patterns (see the `tables` module). An
-//! AR 20 key-on's attack likewise starts at the first update after the key
-//! edge, and is first heard 66, 66 and 67 samples after the same three
-//! writes at F-number 0x430.
+//! on, counted from reset. Within a sample the envelope's phase turn (attack
+//! at 0 to decay, or decay at SL to sustain) and any rate update come before
+//! the key edges arriving that sample; turns run on non-update samples too,
+//! do not chain within one sample, and replace a rate update when they land
+//! on an update sample (see the `envelope` module). The key-off row was
+//! measured with writes before samples 4000, 4001 and 4002 from reset, one
+//! sample past a multiple of 3 and the two after, and its three latencies on
+//! S2-S4 fix both the cycle's place after reset and that order: no other
+//! place or order gives all three. The same cycle and order give every other
+//! key-off measured, on S1 and on the other channels' types, and the slow
+//! rates' first steps fall on the measured updates of the global counter:
+//! D1R 16 heard 11, 10 and 9 samples after those three writes, D1R 13 83, 82
+//! and 81, RR 7 11, 10 and 9, and RR 3 227, 226 and 225. After an AR 31
+//! key-on, the envelope turns to decay on the sample after the key edge
+//! (never on the key-on sample itself), so the first decay step comes with
+//! the first update at least two samples after the key-on reaches the
+//! envelope. The counter's overflow, which skips 0, brings every slow step 3
+//! samples sooner each 12,285 samples from the first, 12,288 samples after
+//! reset (see the `tables` module). At D1R 24 on key code 16 that step is
+//! heard 6, 7 and 7 samples after a key-on written before those three
+//! samples, which also fixes the phase of the fast rates' step patterns (see
+//! the `tables` module). An AR 20 key-on's attack likewise starts at the
+//! first update after the key edge, and is first heard 66, 66 and 67 samples
+//! after the same three writes at F-number 0x430.
 //!
-//! More measurements settle the rest of that order. The turns chain on an
-//! update: an AR 30 or 31 key-on at SL 0 holds full level at every D1R,
-//! written at each of the three places, so the attack turns to decay and on
-//! to sustain before any decay step. The turn to sustain waits for an
-//! update and takes its place, so such a note's first D2R step comes with
-//! the second update from the key edge, counting one on the edge's own
-//! sample: at D2R 28 or 31 on channel 1's S4, it is heard 7, 6 and 8
+//! More measurements settle the rest of that order. An AR 30 or 31 key-on
+//! reaching the envelope on sample `K` leaves attack at 0 on `K`, turns
+//! attack to decay on `K + 1`, and at SL 0 turns decay to sustain on
+//! `K + 2`, replacing any update on `K + 1` or `K + 2`. At SL 0 it therefore
+//! holds full level at every D1R at all three cycle places, and its first
+//! D2R step comes with the second update from the key edge, counting one on
+//! `K` itself: at D2R 28 or 31 on channel 1's S4, it is heard 7, 6 and 8
 //! samples after key-ons written before samples 200, 201 and 202, and on
-//! channel 4's S2 and channel 6's S3 8, 7 and 6. And a key-on edge takes the place
+//! channel 4's S2 and channel 6's S3 8, 7 and 6. Sweeping mid-decay and
+//! near-key-on SL writes across all 24 slots fixes both SL's buffered
+//! slot-14 uptake and non-chained pre-key turns on non-update samples (see
+//! the `envelope` and `timing` modules). And a key-on edge takes the place
 //! of its sample's update: an RR 15 note keyed off, then on again at AR 0
 //! 2, 3, 4, 5, 8 or 12 samples later, so that the new attack stands still,
 //! keeps exactly the release steps of the updates strictly between the two
@@ -429,10 +433,11 @@ impl Opn2 {
     /// Within a sample: the timers count, and a timer A overflow in CSM mode
     /// keys channel 3 on for this sample alone. The LFO output is read and
     /// then the LFO counts. Every third sample, starting with the third, is
-    /// an envelope update. Each channel then runs SSG-EG and the envelope
-    /// update, turns each envelope's phase if its level calls for it, takes
-    /// the key edges arriving from `$28`, computes its operators into its
-    /// output latch, and advances their phase counters.
+    /// an envelope update. Each channel then runs SSG-EG, performs at most
+    /// one envelope phase turn (attack at 0 to decay, or decay at SL to
+    /// sustain) or the envelope update when no turn or SSG-EG loop restart
+    /// ran, takes the key edges arriving from `$28`, computes its operators
+    /// into its output latch, and advances their phase counters.
     /// The output is each channel's latched level through the pan bits and
     /// any delay the channel has after the pan stage, then the DAC ladder.
     /// The DAC's level replaces channel 6's past that delay, so its pan bits
