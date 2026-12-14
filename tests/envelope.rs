@@ -348,10 +348,10 @@ fn an_attack_slowed_at_full_level_stays_there() {
 
 #[test]
 fn an_instant_attack_at_sustain_level_0_never_takes_a_decay_step() {
-    // An AR 30 or 31 key-on reaches 0 at once, and at SL 0 the attack turns
-    // to decay and on to sustain in the same sample, before any update can
-    // step the decay. Measured on channel 1's S4: every D1R sounds as D1R 0
-    // does, keyed on before samples 1024, 1025 and 1026.
+    // An AR 30 or 31 key-on reaches 0 at once. The next two samples turn
+    // to decay and sustain, replacing any rate update on either sample.
+    // On channel 1's S4 every D1R sounds like D1R 0 when keyed on before
+    // samples 1024, 1025 and 1026.
     for attack_rate in [30, 31] {
         for place in 0..3 {
             let note = |decay_rate| {

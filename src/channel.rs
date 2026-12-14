@@ -69,13 +69,12 @@
 //!   the key edges and most registers at once, and TL, DT, MUL, AM enable,
 //!   AMS and the F-number late on some channels. The envelope generator
 //!   reads each operator's key code one sample after the phase generator
-//!   hears its pitch. Envelope rate registers (AR, KS, D1R, D2R and RR)
-//!   reach every slot a sample after TL's slot rule says, from the values
-//!   written a sample before, while a `$28` written right after `$50` or a
-//!   paired pitch write on its boundary carries KS, AR and key code to that
-//!   `$28`'s key-ons on every slot. No measurement covers the CSM key: this
-//!   model takes it with the key edges, so a CSM key-on never meets
-//!   registers S1 has not taken up yet.
+//!   hears its pitch. Rate settings (including KS) and SL reach each
+//!   slot a sample behind TL. If the key edge arrives first, a `$28` written
+//!   after `$50` or a paired pitch write at the same sample boundary carries
+//!   KS, AR and key code to its key-ons. No measurement covers the CSM key.
+//!   The model applies it with the key edges so a CSM key-on sees the
+//!   same registers as a manual key-on.
 //! - Operators sample the algorithm in `$B0` at two points. Modulation
 //!   uses TL's slot rule (first slot 14). S3 on every channel and S2 on
 //!   channels 1 and 2 still use the previous modulators for one sample.
