@@ -28,8 +28,11 @@
 //! - Hold and the loop restart act only outside attack (see below).
 //! - Nothing else happens at or past 0x200: the phase counter runs on, and
 //!   a loop starts its attack from the level it reached, unclamped.
-//! - At key-off, an inverted output is converted to the plain attenuation
-//!   it shows, so release starts from the level being heard.
+//! - For a keyed operator going into release, determine cycle end from
+//!   the entering attenuation. Then take the heard level, including any
+//!   inversion, before the sustain comparison and this sample's rate step.
+//!   The rate still belongs to the old phase. A loop ending on this sample
+//!   still restarts. These cases are measurable with shapes `$0C` and `$0D`.
 //!
 //! **AR below 31.** The manual leaves SSG-EG undefined there. Nemesis's
 //! notes say the toggle flag flips on every sample while the attenuation is
@@ -90,9 +93,19 @@ pub(crate) enum Step {
     RestartEnvelopeAndPhase,
 }
 
-/// Decide whether the level carried into this sample ends a cycle.
-pub(crate) fn step(envelope: &mut Envelope, registers: &EnvelopeRegisters, key_code: u8) -> Step {
-    if !enabled(registers) || envelope.attenuation < CYCLE_END {
+/// A simultaneous key-off changes the level seen by the envelope update.
+/// The cycle comparator has already sampled the unreflected level.
+pub(crate) fn step(
+    envelope: &mut Envelope,
+    registers: &EnvelopeRegisters,
+    key_code: u8,
+    releasing: bool,
+) -> Step {
+    let at_cycle_end = envelope.attenuation >= CYCLE_END;
+    if releasing {
+        envelope.attenuation = envelope.output(registers);
+    }
+    if !enabled(registers) || !at_cycle_end {
         return Step::Advance;
     }
     if envelope.phase == Phase::Release {
@@ -177,7 +190,7 @@ mod tests {
         let mut restarts = 0;
         let mut outputs = Vec::with_capacity(samples);
         for sample in 0..samples {
-            let ssg = step(&mut envelope, &registers, 0);
+            let ssg = step(&mut envelope, &registers, 0, false);
             if ssg == Step::RestartEnvelopeAndPhase {
                 restarts += 1;
             }
@@ -352,7 +365,8 @@ mod tests {
         envelope.attenuation = 0x80;
         let heard = envelope.output(&registers);
         assert_eq!(heard, 0x180);
-        envelope.key_off(&registers);
+        assert_eq!(step(&mut envelope, &registers, 0, true), Step::Advance);
+        envelope.key_off();
         assert_eq!(envelope.output(&registers), heard);
         assert_eq!(envelope.phase, Phase::Release);
     }
@@ -365,7 +379,7 @@ mod tests {
             attenuation: 0x200,
             ssg_toggled: false,
         };
-        assert_eq!(step(&mut envelope, &registers, 0), Step::Advance);
+        assert_eq!(step(&mut envelope, &registers, 0, false), Step::Advance);
         assert_eq!(envelope.attenuation, MAX_ATTENUATION);
     }
 
@@ -416,7 +430,7 @@ mod tests {
         update_inversion(&mut envelope, &registers);
         assert!(envelope.ssg_toggled, "the attack starts past the cycle end");
         assert!(!output_inverted(&envelope, &registers));
-        assert_eq!(step(&mut envelope, &registers, 0), Step::Advance);
+        assert_eq!(step(&mut envelope, &registers, 0, false), Step::Advance);
         assert_eq!(envelope.phase, Phase::Attack);
         assert_eq!(envelope.attenuation, MAX_ATTENUATION, "not frozen yet");
         update_inversion(&mut envelope, &registers);
@@ -474,7 +488,11 @@ mod tests {
                 attenuation: CYCLE_END,
                 ssg_toggled: false,
             };
-            assert_eq!(step(&mut envelope, &regs, 0), expected, "SSG ${ssg:02X}");
+            assert_eq!(
+                step(&mut envelope, &regs, 0, false),
+                expected,
+                "SSG ${ssg:02X}"
+            );
             if expected != Step::Advance {
                 assert_eq!((envelope.phase, envelope.attenuation), (Phase::Attack, 0));
             }

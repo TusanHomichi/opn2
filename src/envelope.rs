@@ -206,12 +206,9 @@ impl Envelope {
         self.enter_attack(registers, key_code);
     }
 
-    /// A key-off edge: release begins. An SSG-EG output that was inverted is
-    /// first converted, so release starts from the level being heard.
-    pub(crate) fn key_off(&mut self, registers: &EnvelopeRegisters) {
-        if crate::ssg::output_inverted(self, registers) {
-            self.attenuation = crate::ssg::invert(self.attenuation);
-        }
+    /// Enter release after the current sample's phase and rate decisions.
+    /// The SSG-EG step has already converted an inverted release level.
+    pub(crate) fn key_off(&mut self) {
         self.phase = Phase::Release;
     }
 
@@ -760,7 +757,7 @@ mod tests {
         let registers = registers();
         let mut envelope = Envelope::default();
         envelope.key_on(&registers, 0);
-        envelope.key_off(&registers);
+        envelope.key_off();
         assert_eq!(envelope.phase, Phase::Release);
         updates_until(&mut envelope, &registers, 0, |e| {
             e.attenuation == MAX_ATTENUATION
@@ -822,7 +819,7 @@ mod tests {
                 ssg_toggled: false,
             };
             env.before_keys(&regs, 0, Some(0), key_off);
-            env.key_off(&regs);
+            env.key_off();
             assert_eq!(
                 (env.phase, env.attenuation),
                 (Phase::Release, expected_att),
@@ -888,7 +885,7 @@ mod tests {
             ssg_toggled: false,
         };
         // U+1: SSG-EG restarts into Attack(0); before_keys is skipped on this sample.
-        let ssg = crate::ssg::step(&mut env, &regs, 0);
+        let ssg = crate::ssg::step(&mut env, &regs, 0, false);
         assert_eq!(ssg, crate::ssg::Step::RestartEnvelopeAndPhase);
         assert_eq!((env.phase, env.attenuation), (Phase::Attack, 0));
         // U+2 (non-update): Attack -> Decay.
