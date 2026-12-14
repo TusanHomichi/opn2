@@ -17,9 +17,8 @@
 
 mod common;
 
-use common::{
-    Operator, key, render, set_algorithm, set_operator, set_pitch, write_operator_register,
-};
+use common::envelope::{key_delay, lone, next_eg_update, rate_pickup, slot};
+use common::{Operator, key, render, write_operator_register};
 use opn2::{ChipVariant, Opn2};
 
 /// A full-level sine held in decay (`SL = 15, D1R = 0, RR = 15`).
@@ -27,45 +26,6 @@ const HELD: Operator = Operator {
     sustain_release: 0xFF,
     ..Operator::SINE
 };
-
-/// Operator slot `0..24` in compute order: S1, S3, S2, S4 across channels 1–6.
-fn slot(channel: usize, operator: usize) -> usize {
-    [0, 12, 6, 18][operator] + channel
-}
-
-/// Buffered slot-14 uptake delay for envelope rates and SL, in native samples.
-fn rate_pickup(slot: usize) -> usize {
-    if slot >= 14 { 1 } else { 2 }
-}
-
-/// `$28` key path delay from write to envelope, in native samples.
-fn key_delay(channel: usize, operator: usize) -> usize {
-    let channel_delay = if channel < 2 { 2 } else { 1 };
-    channel_delay + usize::from(operator == 0)
-}
-
-/// One carrier in algorithm 7 on `variant`, not yet keyed on.
-fn lone(
-    variant: ChipVariant,
-    channel: usize,
-    operator: usize,
-    patch: Operator,
-    block: u8,
-    fnum: u16,
-) -> Opn2 {
-    let mut chip = Opn2::new(variant);
-    set_algorithm(&mut chip, channel, 7, 0);
-    for index in 0..4 {
-        let patch = if index == operator {
-            patch
-        } else {
-            Operator::SILENT
-        };
-        set_operator(&mut chip, channel, index, patch);
-    }
-    set_pitch(&mut chip, channel, block, fnum);
-    chip
-}
 
 /// First sample index where two stereo streams differ.
 fn first_diff(a: &[[i32; 2]], b: &[[i32; 2]]) -> Option<usize> {
@@ -538,11 +498,6 @@ fn ssg_eg_fast_decay_side_effect_with_half_band_sustain_check() {
     // Control without SSG-EG: max step is 8, so both phases catch SL 1.
     assert!(tail_peak(&run(0x00, 198)) > 100);
     assert!(tail_peak(&run(0x00, 201)) > 100);
-}
-
-/// First envelope update sample (`s % 3 == 2`) at or after `from`.
-fn next_eg_update(from: usize) -> usize {
-    from + (2 + 3 - from % 3) % 3
 }
 
 /// Sample `R` on which an `AR=31, SL=0, D2R=31` SSG-EG loop keyed on at `k0`

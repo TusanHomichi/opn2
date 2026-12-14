@@ -7,6 +7,8 @@
     reason = "each integration test binary uses a subset of this helper module"
 )]
 
+pub mod envelope;
+
 use opn2::{ChipVariant, NTSC_MASTER_CLOCK_HZ, Opn2};
 
 /// The native sample rate at the NTSC clock.

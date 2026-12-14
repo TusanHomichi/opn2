@@ -2,29 +2,13 @@
 
 use super::*;
 
-/// Output latency (in native samples) from envelope calculation to the DAC sum
-/// for each channel: FM output latch plus any post-pan output delay.
-fn output_latency(channel: usize) -> usize {
-    [1, 2, 1, 2, 1, 2][channel]
-}
-
-/// Key-path delay (in native samples) from `$28` to `slot`'s envelope.
-fn key_pickup(channel: usize, operator: usize) -> usize {
-    let base = if channel < 2 { 2 } else { 1 };
-    base + usize::from(slot(channel, operator) < 6)
-}
+use crate::common::envelope::{key_delay, next_eg_update, output_latency};
 
 /// Envelope key-code pickup delay (in native samples) after a pitch commit:
 /// one sample past the phase generator's slot-8 (lone `$A0`) or slot-16
 /// (paired `$A4+$A0`) pickup.
 fn key_code_pickup(slot: usize, paired: bool) -> usize {
     1 + usize::from(slot < if paired { 16 } else { 8 })
-}
-
-/// First envelope update (`sample % 3 == 2`) at or after `from`.
-fn next_update(from: usize) -> usize {
-    let rem = (from + 1) % 3;
-    if rem == 0 { from } else { from + (3 - rem) }
 }
 
 /// Peak left-channel magnitude in the first 45 samples. At MUL 15, an instant
@@ -69,7 +53,7 @@ fn frozen_decay(
 }
 
 /// Verifies a 9-sample commit sweep starting at sample 240: first divergence
-/// from `stayed` lands at `next_update(commit + eg_delay) + lat`, and shifting
+/// from `stayed` lands at `next_eg_update(commit + eg_delay) + lat`, and shifting
 /// the commit by +1 changes the wave iff `(commit + eg_delay) % 3 == 2`.
 fn assert_key_code_sweep(
     base: &Opn2,
@@ -86,7 +70,7 @@ fn assert_key_code_sweep(
         let commit = 240 + d + commit_offset;
         assert_eq!(
             first_difference(&prev, &stayed).map(|off| 240 + off),
-            Some(next_update(commit + eg_delay) + lat),
+            Some(next_eg_update(commit + eg_delay) + lat),
             "{label} commit={commit}"
         );
         let next = run_at(&mut base.clone(), d + 1);
@@ -225,7 +209,7 @@ fn paired_pitch_and_key_events_follow_write_order_and_key_code_lag() {
                 });
                 let on_arrival = {
                     let mut c = base.clone();
-                    let kd = key_pickup(channel, operator);
+                    let kd = key_delay(channel, operator);
                     render(&mut c, 7);
                     write_channel_register(&mut c, channel, 0xA4, (cur_block << 3) | 4);
                     render(&mut c, 2);

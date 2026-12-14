@@ -254,6 +254,7 @@ impl Operator {
         for state in states {
             self.set_key(state, key_on_code);
         }
+        ssg::update_inversion(&mut self.envelope, &registers);
     }
 
     /// The edges the key states, applied in order, make.

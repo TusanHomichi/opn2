@@ -4,6 +4,9 @@
 
 mod common;
 
+#[path = "ssg_eg/turnaround.rs"]
+mod turnaround;
+
 use common::{Operator, render_left, voice, window_peaks};
 
 /// Block 5, F-number 0x400: 64 samples a cycle, so each 64-sample window
@@ -78,10 +81,26 @@ fn mode_09_falls_once_then_stays_silent() {
     assert!(peaks[end..].iter().all(|&peak| peak == 0.0));
 }
 
+/// A rise over 12 dB at the turnaround must fall back by the next
+/// window. A sawtooth instead stays loud after each large rise.
+fn assert_turnaround_pulses(peaks: &[f64]) {
+    let rises = jumps(peaks, true);
+    assert!(rises > 0, "missing turnaround pulse: {peaks:?}");
+    assert_eq!(rises, jumps(peaks, false), "{peaks:?}");
+    let pulses = peaks
+        .windows(3)
+        .filter(|w| {
+            let peak = w[1] + 1.0;
+            peak > 4.0 * (w[0] + 1.0) && peak > 4.0 * (w[2] + 1.0)
+        })
+        .count();
+    assert_eq!(rises, pulses, "unpaired turnaround pulse: {peaks:?}");
+}
+
 #[test]
 fn mode_0a_alternates_falling_and_rising() {
     let peaks = shape(0x0A);
-    assert_eq!(jumps(&peaks, true) + jumps(&peaks, false), 0, "{peaks:?}");
+    assert_turnaround_pulses(&peaks);
     let saw = climbs(&shape(0x08));
     let triangle = climbs(&peaks);
     assert!(triangle >= 5, "{peaks:?}");
@@ -124,7 +143,7 @@ fn mode_0d_rises_once_then_holds_full_level() {
 fn mode_0e_alternates_rising_and_falling() {
     let peaks = shape(0x0E);
     assert!(peaks[0] < 4.0);
-    assert_eq!(jumps(&peaks, true) + jumps(&peaks, false), 0, "{peaks:?}");
+    assert_turnaround_pulses(&peaks);
     assert!(climbs(&peaks) >= 5, "{peaks:?}");
 }
 
@@ -222,12 +241,15 @@ fn spikes(ssg: u8) -> usize {
 }
 
 #[test]
-fn alternating_shapes_turn_around_without_a_transient_in_this_model() {
-    // A chip shows a transient of about 16 samples at each bottom
-    // turnaround of `$0A` and `$0E`, and none in `$0B` and `$0D`. No public
-    // source gives its mechanism at AR 31, so this model turns around in
-    // one sample with no spike (see the crate's `ssg` module).
-    for ssg in [0x0A, 0x0B, 0x0D, 0x0E] {
-        assert_eq!(spikes(ssg), 0, "${ssg:02X}");
+fn alternating_shapes_emit_turnaround_transient_and_hold_shapes_do_not() {
+    // At AR 31, the ALT inversion toggle flips on the update sample reaching
+    // 0x200 before the loop restarts on the next sample, producing a 1-sample
+    // full-level pulse at each bottom turnaround of `$0A` and `$0E` (and none
+    // in the hold shapes `$0B` and `$0D`).
+    for ssg in [0x0A, 0x0E] {
+        assert!(spikes(ssg) >= 5, "${ssg:02X} turnaround spikes");
+    }
+    for ssg in [0x0B, 0x0D] {
+        assert_eq!(spikes(ssg), 0, "${ssg:02X} hold has no isolated spikes");
     }
 }
