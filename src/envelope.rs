@@ -15,7 +15,8 @@
 //!   (see [`crate::timing`]).
 //! - Attack moves exponentially toward 0, `att += (!att * inc) >> 4`, and
 //!   ends at 0. An attack rate of 62 or 63 jumps straight to 0 when the attack
-//!   begins. Raised to 62 or 63 mid-attack, it stalls the attack instead.
+//!   begins. Raising it to 62 or 63 mid-attack stalls an ordinary attack.
+//!   An SSG-EG loop still at or past its cycle limit restarts immediately.
 //!   In that signed arithmetic the step takes `ceil((att + 1) * inc / 16)`
 //!   off, at least 1 even at 0. An attack can sit at 0 for an update: a
 //!   key-on that reaches a note still at full level, or a rate lowered on
@@ -161,6 +162,9 @@ impl EnvelopeRegisters {
     }
 }
 
+/// The two fastest rates jump to full level on entering attack.
+pub(crate) const INSTANT_ATTACK: u8 = 62;
+
 /// The key edges a sample brings an operator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyEdges {
@@ -195,7 +199,7 @@ impl Envelope {
     /// Enters the attack phase. Rates of 62 and 63 skip it at once.
     pub(crate) fn enter_attack(&mut self, registers: &EnvelopeRegisters, key_code: u8) {
         self.phase = Phase::Attack;
-        if registers.rate(Phase::Attack, key_code) >= 62 {
+        if registers.rate(Phase::Attack, key_code) >= INSTANT_ATTACK {
             self.attenuation = 0;
         }
     }
@@ -278,7 +282,7 @@ impl Envelope {
             return;
         }
         if self.phase == Phase::Attack {
-            if rate < 62 {
+            if rate < INSTANT_ATTACK {
                 self.attenuation = attack_step(self.attenuation, step);
             }
             return;
@@ -888,7 +892,13 @@ mod tests {
             ssg_toggled: false,
         };
         // U+1: SSG-EG restarts into Attack(0); before_keys is skipped on this sample.
-        let ssg = crate::ssg::step(&mut env, &regs, 0, false);
+        let ssg = crate::ssg::step(
+            &mut env,
+            &regs,
+            0,
+            crate::key::KeyState::On,
+            KeyEdges::default(),
+        );
         assert_eq!(ssg, crate::ssg::Step::RestartEnvelopeAndPhase);
         assert_eq!((env.phase, env.attenuation), (Phase::Attack, 0));
         // U+2 (non-update): Attack -> Decay.
