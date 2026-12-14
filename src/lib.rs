@@ -436,8 +436,9 @@ impl Opn2 {
     /// an envelope update. Each channel then runs SSG-EG, performs at most
     /// one envelope phase turn (attack at 0 to decay, or decay at SL to
     /// sustain) or the envelope update when no turn or SSG-EG loop restart
-    /// ran, takes the key edges arriving from `$28`, computes its operators
-    /// into its output latch, and advances their phase counters.
+    /// ran, takes the key edges arriving from `$28`, updates SSG-EG inversion,
+    /// computes its operators into its output latch, and advances their phase
+    /// counters.
     /// The output is each channel's latched level through the pan bits and
     /// any delay the channel has after the pan stage, then the DAC ladder.
     /// The DAC's level replaces channel 6's past that delay, so its pan bits

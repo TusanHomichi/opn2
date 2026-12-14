@@ -9,16 +9,15 @@
 //!   reflection about 0x200. This happens outside release, whenever ATT
 //!   differs from a toggle flag. The flag clears at key-on. The inversion
 //!   applies to the output copy, before TL and AM.
-//! - Every native sample, before any envelope update, an attenuation at or
-//!   past 0x200 acts:
-//!   - in release, it jumps to 0x3FF;
-//!   - otherwise, with ALT, the toggle flag flips; with HOLD as well, it
-//!     flips only once;
-//!   - without HOLD, the envelope re-enters attack, which AR 31 completes at
-//!     once; without ALT as well, the phase counter restarts. Like a key-on,
-//!     this loop restart is that sample's single non-chained phase transition:
-//!     it does not chain into attack-to-decay or a rate update on the same
-//!     sample (see [`crate::envelope`]).
+//! - At the end of the sample, ALT checks whether attenuation reached or
+//!   passed 0x200 after the rate update and key edges. In attack, decay or
+//!   sustain it flips the inversion flag. With HOLD the flag stays set once
+//!   it flips. The operator uses the new inversion for this sample.
+//! - At the start of the next sample, a level at or above 0x200 goes silent
+//!   in release. Outside attack, HOLD freezes the cycle. Without HOLD, the
+//!   envelope restarts. AR 31 completes that attack at once. The phase
+//!   counter also restarts unless ALT is set. The next phase change or
+//!   attenuation update must wait another sample (see [`crate::envelope`]).
 //!
 //! The notes consulted give the rest only as emulator code, which this
 //! crate does not use, so the following are this model's reading:
@@ -41,20 +40,19 @@
 //! level drops under 0x200 fixes the inversion for that repetition, so the
 //! outcome varies from run to run. The notes give the exact hold and loop
 //! conditions only as emulator code. This model's rule: with ALT, the flag
-//! toggles in any phase, while hold and the loop restart wait until the
+//! toggles outside release, while hold and the loop restart wait until the
 //! attack has brought the level under 0x200. That reproduces black-box
 //! measurements at AR 20: `$09` and `$0F` both attack smoothly to the peak
 //! and then decay to silence. Were hold to act during attack as well, both
 //! would stay silent, because a key-on from silence starts at 0x3FF. With
 //! AR 31 the attack ends the sample it starts, and none of this applies.
 //!
-//! **Turnaround (open).** At AR 31 the alternating shapes `$0A` and `$0E`
-//! toggle and restart the attack in the same sample, so their output turns
-//! around without a step. Black-box measurement of a chip shows a transient
-//! of about 16 samples at each bottom turnaround of `$0A` and `$0E`, and
-//! none in the hold shapes `$0B` and `$0D`. The notes consulted do not
-//! account for it: their noise spike needs a slow attack, and they compare
-//! no AR 31 traces of these shapes. This model leaves the transient out.
+//! **Turnaround.** At AR 31, shapes `$0A` and `$0E` can reflect 0x200 to
+//! zero for just the sample that reaches the bottom. The loop restarts on
+//! the following sample. An overshoot reflects with 10-bit wraparound.
+//! This timing matches the aligned reference. Separate chip measurements
+//! report a roughly 16-sample transient. Its duration on hardware is still
+//! open.
 
 use crate::envelope::{Envelope, EnvelopeRegisters, Phase};
 use crate::tables::MAX_ATTENUATION;
@@ -92,7 +90,7 @@ pub(crate) enum Step {
     RestartEnvelopeAndPhase,
 }
 
-/// The per-sample SSG-EG step.
+/// Decide whether the level carried into this sample ends a cycle.
 pub(crate) fn step(envelope: &mut Envelope, registers: &EnvelopeRegisters, key_code: u8) -> Step {
     if !enabled(registers) || envelope.attenuation < CYCLE_END {
         return Step::Advance;
@@ -102,9 +100,6 @@ pub(crate) fn step(envelope: &mut Envelope, registers: &EnvelopeRegisters, key_c
         return Step::Advance;
     }
     let (alternate, hold) = (registers.ssg & ALTERNATE != 0, registers.ssg & HOLD != 0);
-    if alternate && !(hold && envelope.ssg_toggled) {
-        envelope.ssg_toggled = !envelope.ssg_toggled;
-    }
     if envelope.phase == Phase::Attack {
         return Step::Advance;
     }
@@ -119,6 +114,18 @@ pub(crate) fn step(envelope: &mut Envelope, registers: &EnvelopeRegisters, key_c
         Step::RestartEnvelope
     } else {
         Step::RestartEnvelopeAndPhase
+    }
+}
+
+/// Sample ALT after the envelope and key edges, before computing the output.
+/// A key-off on the threshold sample has already entered release.
+pub(crate) fn update_inversion(envelope: &mut Envelope, registers: &EnvelopeRegisters) {
+    if enabled(registers)
+        && registers.ssg & ALTERNATE != 0
+        && envelope.attenuation >= CYCLE_END
+        && envelope.phase != Phase::Release
+    {
+        envelope.ssg_toggled = registers.ssg & HOLD != 0 || !envelope.ssg_toggled;
     }
 }
 
@@ -165,6 +172,7 @@ mod tests {
     fn run_with(registers: EnvelopeRegisters, samples: usize) -> (Vec<u16>, usize) {
         let mut envelope = Envelope::default();
         envelope.key_on(&registers, 0);
+        update_inversion(&mut envelope, &registers);
         let mut counter = 0;
         let mut restarts = 0;
         let mut outputs = Vec::with_capacity(samples);
@@ -183,6 +191,7 @@ mod tests {
             if ssg == Step::Advance {
                 envelope.clock(&registers, 0, eg_counter);
             }
+            update_inversion(&mut envelope, &registers);
             outputs.push(envelope.output(&registers));
         }
         (outputs, restarts)
@@ -261,10 +270,26 @@ mod tests {
     }
 
     #[test]
-    fn mode_0a_alternates_without_jumps() {
+    fn mode_0a_alternates_with_single_sample_turnaround_inversion() {
         let (outputs, restarts) = run(0x0A, 6000);
         assert_eq!(restarts, 0, "alternating shapes keep the phase running");
-        assert_eq!(jumps(&outputs), 0);
+        // Each cycle end updates att to 0x200 and flips ALT inversion on that
+        // same sample (a 1-sample turnaround pulse) before restarting at att 0
+        // on the next sample, so every jump is a single-sample turnaround pair.
+        let jump_positions: Vec<usize> = outputs
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, pair)| (pair[0].abs_diff(pair[1]) > 0x100).then_some(i))
+            .collect();
+        assert!(!jump_positions.is_empty());
+        assert!(jump_positions.len().is_multiple_of(2));
+        for pair in jump_positions.as_chunks::<2>().0 {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "each turnaround is a 1-sample pulse: {pair:?}"
+            );
+        }
         assert!(
             turns(&outputs) >= 10,
             "{} direction changes",
@@ -283,12 +308,19 @@ mod tests {
     #[test]
     fn mode_0b_decays_once_then_holds_full_level() {
         let (outputs, _) = run(0x0B, 6000);
+        // On the update sample reaching 0x200, ALT flips before output so the
+        // held full level (`invert(0x200) == 0`) begins immediately.
         let end = outputs
             .iter()
-            .position(|&level| level == 0x200)
-            .expect("cycle ends");
-        assert!(end > 100);
-        assert!(outputs[end + 1..].iter().all(|&level| level == 0));
+            .position(|&level| level == 0x1FC)
+            .expect("decays to the last step before 0x200");
+        let hold_start = end
+            + outputs[end..]
+                .iter()
+                .position(|&level| level == 0)
+                .expect("flips to full level at 0x200");
+        assert!(hold_start > 100);
+        assert!(outputs[hold_start..].iter().all(|&level| level == 0));
     }
 
     #[test]
@@ -308,7 +340,8 @@ mod tests {
             "/_ ends silent"
         );
         let (alternating, restarts) = run(0x0E, 6000);
-        assert_eq!((restarts, jumps(&alternating)), (0, 0));
+        assert_eq!(restarts, 0);
+        assert!(jumps(&alternating) > 0 && jumps(&alternating).is_multiple_of(2));
     }
 
     #[test]
@@ -380,13 +413,39 @@ mod tests {
             output_inverted(&envelope, &registers),
             "ATT starts inverted"
         );
+        update_inversion(&mut envelope, &registers);
+        assert!(envelope.ssg_toggled, "the attack starts past the cycle end");
+        assert!(!output_inverted(&envelope, &registers));
         assert_eq!(step(&mut envelope, &registers, 0), Step::Advance);
         assert_eq!(envelope.phase, Phase::Attack);
         assert_eq!(envelope.attenuation, MAX_ATTENUATION, "not frozen yet");
-        assert!(envelope.ssg_toggled, "the attack starts past the cycle end");
-        assert!(!output_inverted(&envelope, &registers));
-        step(&mut envelope, &registers, 0);
+        update_inversion(&mut envelope, &registers);
         assert!(envelope.ssg_toggled, "HOLD lets it flip once");
+    }
+
+    #[test]
+    fn update_inversion_flips_on_cycle_end_outside_release() {
+        for ssg in [0x0A, 0x0B, 0x0E, 0x0F] {
+            let regs = registers(ssg);
+            let mut active = Envelope {
+                phase: Phase::Decay,
+                attenuation: CYCLE_END,
+                ssg_toggled: false,
+            };
+            update_inversion(&mut active, &regs);
+            assert!(active.ssg_toggled, "SSG ${ssg:02X} flips in Decay at 0x200");
+
+            let mut released = Envelope {
+                phase: Phase::Release,
+                attenuation: CYCLE_END,
+                ssg_toggled: false,
+            };
+            update_inversion(&mut released, &regs);
+            assert!(
+                !released.ssg_toggled,
+                "SSG ${ssg:02X} must not flip in Release"
+            );
+        }
     }
 
     #[test]

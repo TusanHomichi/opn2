@@ -5,10 +5,8 @@
 
 mod common;
 
-use common::{
-    Operator, chip, key, render, set_algorithm, set_operator, set_pitch, write_channel_register,
-    write_operator_register,
-};
+use common::envelope::{rate_pickup, slot};
+use common::{Operator, key, render, set_pitch, write_channel_register, write_operator_register};
 use opn2::Opn2;
 
 /// A full-level sine that holds: AR 31, D1R 0, SL 15, RR 15.
@@ -20,18 +18,14 @@ const HELD: Operator = Operator {
 /// `patch` on one operator of `channel`, alone (algorithm 7), at a pitch,
 /// not yet keyed on.
 fn lone(channel: usize, operator: usize, patch: Operator, block: u8, fnum: u16) -> Opn2 {
-    let mut chip = chip();
-    set_algorithm(&mut chip, channel, 7, 0);
-    for index in 0..4 {
-        let patch = if index == operator {
-            patch
-        } else {
-            Operator::SILENT
-        };
-        set_operator(&mut chip, channel, index, patch);
-    }
-    set_pitch(&mut chip, channel, block, fnum);
-    chip
+    common::envelope::lone(
+        opn2::ChipVariant::Ym3438Cmos,
+        channel,
+        operator,
+        patch,
+        block,
+        fnum,
+    )
 }
 
 /// `patch` keyed on before sample `keyed_at`, and the `samples` from there.
@@ -44,12 +38,6 @@ fn from_key_on(mut chip: Opn2, channel: usize, keyed_at: usize, samples: usize) 
 /// The first sample at which two outputs differ.
 fn first_difference(a: &[[i32; 2]], b: &[[i32; 2]]) -> Option<usize> {
     a.iter().zip(b).position(|(a, b)| a != b)
-}
-
-/// The slot (0..24) the chip computes an operator in: all six channels'
-/// S1, then S3, S2 and S4.
-fn slot(channel: usize, operator: usize) -> usize {
-    [0, 12, 6, 18][operator] + channel
 }
 
 /// The writes the slow-step measurement made before sample 160.
@@ -259,12 +247,6 @@ fn ar_written(
     write_operator_register(&mut chip, channel, operator, 0x50, to);
     samples.extend(render(&mut chip, 300));
     samples
-}
-
-/// Measured delay for an envelope rate write (AR, KS, D1R, D2R, RR), in
-/// native samples.
-fn rate_pickup(slot: usize) -> usize {
-    if slot >= 14 { 1 } else { 2 }
 }
 
 /// Control timing used as the baseline for the attack sweep.
