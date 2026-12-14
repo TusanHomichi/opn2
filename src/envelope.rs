@@ -53,9 +53,9 @@
 //! Black-box measurement fixes the order within a sample (see
 //! [Timing](crate#timing)):
 //!
-//! 1. Silence-band clamp on the level carried into the sample: outside
-//!    attack and without a key-on edge, attenuation `>= 0x3F0` becomes
-//!    `0x3FF`.
+//! 1. Outside attack, a sample without a key-on clamps attenuation to
+//!    `0x3FF` at or above `0x3F0`. SSG-EG uses `0x200` during release,
+//!    including the key-off sample after reflecting any inverted level.
 //! 2. At most one phase turn on the state carried into the sample, on
 //!    update and non-update samples alike: an attack at 0 turns to decay,
 //!    else a decay matching SL turns to sustain. Turns do not chain within
@@ -214,8 +214,8 @@ impl Envelope {
 
     /// A sample's envelope work before its key edges. On every sample:
     ///
-    /// 1. Silence-band clamp for non-attack levels `>= 0x3F0` unless a key-on
-    ///    arrives.
+    /// 1. Apply the silence clamp outside attack unless a key-on arrives.
+    ///    SSG-EG release uses the lower cycle limit.
     /// 2. At most one phase turn on the state entering this sample: an attack
     ///    at 0 turns to decay, else a decay at SL turns to sustain. A turn
     ///    replaces any rate step on that sample.
@@ -229,9 +229,12 @@ impl Envelope {
         eg_counter: Option<u16>,
         edges: KeyEdges,
     ) {
-        // Inspect the level carried into this sample. An edge into
-        // attack can still use the last step, even inside the band.
-        if !edges.on && self.phase != Phase::Attack && self.attenuation >= SILENCE_BAND {
+        // A key-on can still retrace the last rate step inside the band.
+        if !edges.on
+            && self.phase != Phase::Attack
+            && (self.attenuation >= SILENCE_BAND
+                || crate::ssg::at_release_limit(self, registers, edges.off))
+        {
             self.attenuation = MAX_ATTENUATION;
         }
         if self.phase == Phase::Attack && self.attenuation == 0 {

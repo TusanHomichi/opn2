@@ -306,3 +306,116 @@ fn mode_0c_key_off_on_restart_sample_resets_phase_and_releases_full_level() {
         }
     }
 }
+
+#[test]
+fn inverted_ssg_key_off_at_zero_attenuation_silences_immediately_outside_attack() {
+    use ChipVariant::{Ym2612Discrete, Ym3438Cmos};
+
+    // With SL=0, D2R=0, RR=0 on an inverted shape, att stays 0x000 (heard 0x200).
+    // On the negative half-wave (block 5, fnum 0x400, ~48 samples after key-on),
+    // att=0x200 produces a non-zero excursion below baseline while 0x3FF is baseline.
+    for variant in [Ym3438Cmos, Ym2612Discrete] {
+        let baseline = Opn2::new(variant).clock_native_sample()[0];
+        for ssg in [0x0C, 0x0D, 0x0E, 0x0F] {
+            let patch = Operator {
+                am_decay: 31,
+                sustain_rate: 0,
+                sustain_release: 0x00, // SL=0, RR=0
+                ssg,
+                ..Operator::SINE
+            };
+            let mut base = lone_s4(variant, patch);
+            render(&mut base, 200);
+            key(&mut base, 0, 0xF);
+            // Key-off at t=245, 246, 247 (all 3 EG phases) arrives in Sustain at
+            // 247, 248, 249 (heard at 248, 249, 250 = index 3 after key-off).
+            for dt in [45usize, 46, 47] {
+                let mut chip = base.clone();
+                render(&mut chip, dt);
+                key(&mut chip, 0, 0);
+                let out = render(&mut chip, 6);
+                assert_ne!(
+                    out[2][0], baseline,
+                    "{variant:?} ${ssg:02X} dt={dt}: inverted 0x200 is audible before key-off"
+                );
+                assert_eq!(
+                    out[3][0], baseline,
+                    "{variant:?} ${ssg:02X} dt={dt}: inverted 0x000->0x200 silences on key-off sample"
+                );
+            }
+        }
+
+        // ALT loop $0A enters its inverted second cycle at t=252 (restart -> Attack)
+        // with phase running continuously into the negative half-wave:
+        // key-off arriving in Attack (t=253, koff=251) keeps 0x200 for one sample,
+        // whereas key-off arriving in Decay (t=254, koff=252) silences immediately.
+        let alt_patch = Operator {
+            am_decay: 31,
+            sustain_release: 0xF0, // SL=15, RR=0
+            ssg: 0x0A,
+            ..Operator::SINE
+        };
+        let mut alt = lone_s4(variant, alt_patch);
+        render(&mut alt, 200);
+        key(&mut alt, 0, 0xF);
+
+        let mut in_attack = alt.clone();
+        render(&mut in_attack, 51);
+        key(&mut in_attack, 0, 0);
+        let out_atk = render(&mut in_attack, 6);
+        assert_ne!(
+            out_atk[3][0], baseline,
+            "{variant:?} $0A: key-off in Attack at att=0x000 keeps 0x200 on that sample"
+        );
+        assert_eq!(
+            out_atk[4][0], baseline,
+            "{variant:?} $0A: silences on the sample after Attack key-off"
+        );
+
+        let mut in_decay = alt;
+        render(&mut in_decay, 52);
+        key(&mut in_decay, 0, 0);
+        let out_dec = render(&mut in_decay, 6);
+        assert_eq!(
+            out_dec[3][0], baseline,
+            "{variant:?} $0A: key-off in Decay at att=0x000 silences immediately"
+        );
+    }
+}
+
+#[test]
+fn mode_0b_hold_key_off_on_update_steps_from_full_level_by_pre_key_off_rate() {
+    use ChipVariant::{Ym2612Discrete, Ym3438Cmos};
+
+    for variant in [Ym3438Cmos, Ym2612Discrete] {
+        let baseline = Opn2::new(variant).clock_native_sample()[0];
+        let patch = Operator {
+            am_decay: 31,
+            sustain_release: 0xF0, // SL=15, RR=0
+            ssg: 0x0B,
+            ..Operator::SINE
+        };
+        let mut base = lone_s4(variant, patch);
+        render(&mut base, 200);
+        key(&mut base, 0, 0xF);
+
+        let mut non_update = base.clone();
+        render(&mut non_update, 51);
+        key(&mut non_update, 0, 0);
+        render(&mut non_update, 6);
+        let peak_non_update = peak_above_baseline(&mut non_update, baseline, WINDOW);
+
+        let mut on_update = base;
+        render(&mut on_update, 52);
+        key(&mut on_update, 0, 0);
+        render(&mut on_update, 6);
+        let peak_on_update = peak_above_baseline(&mut on_update, baseline, WINDOW);
+
+        let drop_db = common::decibels(f64::from(peak_non_update) / f64::from(peak_on_update));
+        assert!(
+            (2.5..3.5).contains(&drop_db),
+            "{variant:?} $0B hold: expected ~3 dB drop on update key-off, got {drop_db:.2} dB \
+             (non_update={peak_non_update}, on_update={peak_on_update})"
+        );
+    }
+}

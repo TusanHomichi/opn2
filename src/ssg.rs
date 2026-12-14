@@ -30,9 +30,11 @@
 //!   a loop starts its attack from the level it reached, unclamped.
 //! - For a keyed operator going into release, determine cycle end from
 //!   the entering attenuation. Then take the heard level, including any
-//!   inversion, before the sustain comparison and this sample's rate step.
-//!   The rate still belongs to the old phase. A loop ending on this sample
-//!   still restarts. These cases are measurable with shapes `$0C` and `$0D`.
+//!   inversion, before the silence clamp, sustain comparison and this
+//!   sample's rate step. Outside attack, a converted level at or above
+//!   0x200 silences immediately on that sample. The rate still belongs to
+//!   the old phase. A loop ending on this sample still restarts. These
+//!   cases are measurable across inverted shapes `$0A`–`$0F`.
 //!
 //! **AR below 31.** The manual leaves SSG-EG undefined there. Nemesis's
 //! notes say the toggle flag flips on every sample while the attenuation is
@@ -140,6 +142,17 @@ pub(crate) fn update_inversion(envelope: &mut Envelope, registers: &EnvelopeRegi
     {
         envelope.ssg_toggled = registers.ssg & HOLD != 0 || !envelope.ssg_toggled;
     }
+}
+
+/// A release uses the SSG-EG cycle limit starting on the key-off sample.
+pub(crate) fn at_release_limit(
+    envelope: &Envelope,
+    registers: &EnvelopeRegisters,
+    key_off: bool,
+) -> bool {
+    enabled(registers)
+        && (key_off || envelope.phase == Phase::Release)
+        && envelope.attenuation >= CYCLE_END
 }
 
 /// The step decay, sustain or release adds on an update, or `None` when an

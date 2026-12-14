@@ -702,6 +702,40 @@ mod tests {
     }
 
     #[test]
+    fn inverted_ssg_key_off_at_zero_attenuation_silences_outside_attack_only() {
+        use crate::envelope::Phase;
+        use crate::tables::MAX_ATTENUATION;
+        let key_off = KeyInput::edges(crate::key::Edges::One(false), false);
+        for (phase, expected_on_koff) in [
+            (Phase::Attack, 0x200),
+            (Phase::Decay, MAX_ATTENUATION),
+            (Phase::Sustain, MAX_ATTENUATION),
+        ] {
+            for counter in [None, Some(1)] {
+                let mut op = Operator::default();
+                op.write(0x5, 0x1F); // AR 31
+                op.write(0x6, 0x1F); // D1R 31
+                op.write(0x8, 0xF0); // SL 15, RR 0
+                op.write(0x9, 0x0C); // SSG-EG ATT=1 (inverted)
+                op.take_up_all();
+                op.clock_envelope(KeyInput::held(true), false, 0, None);
+                op.envelope.phase = phase;
+                op.envelope.attenuation = 0;
+
+                op.clock_envelope(key_off, false, 0, counter);
+                assert_eq!(
+                    (op.envelope.phase, op.envelope.attenuation),
+                    (Phase::Release, expected_on_koff),
+                    "phase={phase:?} counter={counter:?}"
+                );
+                // On the following sample, Release at 0x200 also silences.
+                op.clock_envelope(KeyInput::held(false), false, 0, None);
+                assert_eq!(op.envelope.attenuation, MAX_ATTENUATION);
+            }
+        }
+    }
+
+    #[test]
     fn modulation_is_halved_into_phase_steps() {
         let mut operator = Operator::default();
         operator.write(0x5, 0x1F);
