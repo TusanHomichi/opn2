@@ -170,7 +170,8 @@ impl Opn2 {
                     code @ 4..=6 => usize::from(code - 1),
                     _ => return,
                 };
-                self.channels[channel].write_keys(value);
+                let pitches = self.channel_pitches(channel);
+                self.channels[channel].write_keys(value, pitches);
             }
             0x2A => self.dac_sample = value,
             0x2B => self.dac_enabled = value & 0x80 != 0,

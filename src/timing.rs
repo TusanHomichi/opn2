@@ -50,6 +50,13 @@
 //! bit in `$60` on the scale timing (slot 14), and writes to RR leave SL
 //! in `$80` on the control timing (slot 6).
 //!
+//! The envelope generator's key code also lags the phase generator's pitch
+//! by one sample on every slot: one sample after [`Input::Pitch`] for a lone
+//! `$A0` (2 samples on slots 0-7, 1 on slots 8-23), and one sample after
+//! [`Input::PairedPitch`] for a same-boundary `$A4+$A0` pair (2 samples on
+//! slots 0-15, 1 on slots 16-23). The same 1-sample lag applies to channel 3
+//! special-mode pitch writes and `$27` mode switches.
+//!
 //! Writes of AR 24, 26 or 28 timed during an AR 14 attack at
 //! key code 18, landing on each of 240 consecutive samples, fit TL's
 //! slot rule applied to the value written a sample earlier: slots 14 and on
@@ -71,17 +78,21 @@
 //! and from a finished release, and start low from a release under way.
 //! Written before the `$28`, the AR reaches every slot's key-on, those
 //! four included, with the slot fresh from power-on, fully released or
-//! still releasing. So a `$28` right after a `$50` (KS/AR) write on one
-//! boundary carries the KS and AR it finds to each key-on edge it makes
-//! ([`crate::key`]), and the slots whose key path is shorter than their
-//! rate path ([`Input::delay`]) start their attack with them. The other
-//! slots have taken that `$50` write up by their key edge anyway, and a
-//! later `$50` write from the boundaries since stands. That a `$28` lands
-//! behind an earlier write reads, as with `$A0` behind `$A4`, as the chip
-//! taking the writes in turn; no measurement covers `$50` written between
-//! two `$28` writes on one boundary, and this model gives the key-on the
-//! KS and AR the `$28` found. Written a sample or more before the `$28`,
-//! `$50` reaches every slot by its key edge.
+//! still releasing. The same boundary ordering holds for a paired pitch
+//! write (`$A4+$A0`, or a channel 3 special-mode pair) and `$28`: on slots
+//! 8-11 and 14-15 the key path is shorter than `1 + Input::PairedPitch.delay`,
+//! so a paired pitch written before `$28` rides the key-on edge while one
+//! written after `$28` misses it. So a `$28` right after a `$50` (KS/AR) or
+//! paired pitch write on one boundary carries the KS/AR and key code it
+//! finds to each key-on edge it makes ([`crate::key`]), and the slots whose
+//! key path is shorter than their rate or envelope key-code path start their
+//! attack with them. The other slots have taken those writes up by their key
+//! edge anyway, and a later write from the boundaries since stands. That a
+//! `$28` lands behind an earlier write reads, as with `$A0` behind `$A4`, as
+//! the chip taking the writes in turn; no measurement covers `$50` or pitch
+//! written between two `$28` writes on one boundary, and this model gives
+//! the key-on the values the `$28` found. Written a sample or more before
+//! the `$28`, `$50` and pitch reach every slot by its key edge.
 
 /// The inputs an operator takes up, by the first slot that hears a write
 /// within the sample it lands before (see the module notes).

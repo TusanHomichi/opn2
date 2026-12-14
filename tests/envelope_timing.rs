@@ -6,7 +6,8 @@
 mod common;
 
 use common::{
-    Operator, chip, key, render, set_algorithm, set_operator, set_pitch, write_operator_register,
+    Operator, chip, key, render, set_algorithm, set_operator, set_pitch, write_channel_register,
+    write_operator_register,
 };
 use opn2::Opn2;
 
@@ -938,3 +939,6 @@ fn a_ks_written_right_before_its_key_on_reaches_every_slots_key_on() {
         }
     }
 }
+
+#[path = "envelope_timing/key_code.rs"]
+mod key_code;
