@@ -239,7 +239,10 @@ impl Operator {
         let states = keys.edges.states().chain([keys.level]);
         let states = states.map(|state| state || extra_key);
         let edges = self.key_edges(states.clone());
-        match ssg::step(&mut self.envelope, &registers, key_code) {
+        // An on/off pulse starts from an unkeyed operator. Its attack
+        // establishes the level to release later in this same sample.
+        let releasing = self.keyed && edges.off;
+        match ssg::step(&mut self.envelope, &registers, key_code, releasing) {
             ssg::Step::Advance => self
                 .envelope
                 .before_keys(&registers, key_code, eg_counter, edges),
@@ -252,7 +255,7 @@ impl Operator {
         }
         let key_on_code = keys.key_code.filter(|_| edges.on).unwrap_or(key_code);
         for state in states {
-            self.set_key(state, key_on_code);
+            self.set_key(state, key_on_code, releasing);
         }
         ssg::update_inversion(&mut self.envelope, &registers);
     }
@@ -270,13 +273,16 @@ impl Operator {
     }
 
     /// Applies a key state, acting on an edge against the last one.
-    fn set_key(&mut self, key: bool, key_code: u8) {
+    fn set_key(&mut self, key: bool, key_code: u8, release_sampled: bool) {
         let registers = &self.registers.control.envelope;
         if key && !self.keyed {
             self.envelope.key_on(registers, key_code);
             self.phase = 0;
         } else if !key && self.keyed {
-            self.envelope.key_off(registers);
+            if !release_sampled {
+                self.envelope.attenuation = self.envelope.output(registers);
+            }
+            self.envelope.key_off();
         }
         self.keyed = key;
     }
@@ -377,6 +383,29 @@ mod tests {
         operator.clock_envelope(KeyInput::held(true), false, key_code, None);
         assert_eq!(operator.phase(), 0);
         assert_eq!(operator.envelope.attenuation, 0, "AR 31 attacks at once");
+    }
+
+    #[test]
+    fn one_sample_on_off_pulse_releases_the_level_established_by_its_attack() {
+        use crate::envelope::Phase;
+        use crate::key::Edges;
+
+        for (shape, release_level) in [(0, 0), (0x08, 0), (0x0C, 0x200), (0x0D, 0x200)] {
+            let mut operator = Operator::default();
+            operator.write(0x5, 31);
+            operator.write(0x9, shape);
+            operator.take_up_all();
+
+            let pulse = KeyInput::edges(Edges::Pair(true), false);
+            operator.clock_envelope(pulse, false, 0, Some(0));
+
+            assert!(!operator.keyed);
+            assert_eq!(operator.envelope.phase, Phase::Release);
+            assert_eq!(
+                operator.envelope.attenuation, release_level,
+                "shape {shape:#x}"
+            );
+        }
     }
 
     #[test]
@@ -670,6 +699,40 @@ mod tests {
             (operator.envelope.phase, operator.envelope.attenuation),
             (Phase::Sustain, 32)
         );
+    }
+
+    #[test]
+    fn inverted_ssg_key_off_at_zero_attenuation_silences_outside_attack_only() {
+        use crate::envelope::Phase;
+        use crate::tables::MAX_ATTENUATION;
+        let key_off = KeyInput::edges(crate::key::Edges::One(false), false);
+        for (phase, expected_on_koff) in [
+            (Phase::Attack, 0x200),
+            (Phase::Decay, MAX_ATTENUATION),
+            (Phase::Sustain, MAX_ATTENUATION),
+        ] {
+            for counter in [None, Some(1)] {
+                let mut op = Operator::default();
+                op.write(0x5, 0x1F); // AR 31
+                op.write(0x6, 0x1F); // D1R 31
+                op.write(0x8, 0xF0); // SL 15, RR 0
+                op.write(0x9, 0x0C); // SSG-EG ATT=1 (inverted)
+                op.take_up_all();
+                op.clock_envelope(KeyInput::held(true), false, 0, None);
+                op.envelope.phase = phase;
+                op.envelope.attenuation = 0;
+
+                op.clock_envelope(key_off, false, 0, counter);
+                assert_eq!(
+                    (op.envelope.phase, op.envelope.attenuation),
+                    (Phase::Release, expected_on_koff),
+                    "phase={phase:?} counter={counter:?}"
+                );
+                // On the following sample, Release at 0x200 also silences.
+                op.clock_envelope(KeyInput::held(false), false, 0, None);
+                assert_eq!(op.envelope.attenuation, MAX_ATTENUATION);
+            }
+        }
     }
 
     #[test]

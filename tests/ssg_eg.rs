@@ -4,6 +4,9 @@
 
 mod common;
 
+#[path = "ssg_eg/release.rs"]
+mod release;
+
 #[path = "ssg_eg/turnaround.rs"]
 mod turnaround;
 
