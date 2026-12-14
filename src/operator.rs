@@ -220,9 +220,9 @@ impl Operator {
     /// black-box measurement of key-off finds, and a key-on edge drops its
     /// sample's update, as measurement of short re-keys finds, as does a
     /// key-off reaching an attack (see [`crate::envelope`] and
-    /// [Timing](crate#timing)). A key-on starts with the KS and AR its `$28`
-    /// carries, if any (see [`crate::timing`]). `extra_key` holds the key
-    /// on for this sample on top of `$28`; CSM uses it. A key-on edge
+    /// [Timing](crate#timing)). A key-on starts with the KS, AR and key code
+    /// its `$28` carries, if any (see [`crate::timing`]). `extra_key` holds the
+    /// key on for this sample on top of `$28`; CSM uses it. A key-on edge
     /// restarts the phase counter.
     pub(crate) fn clock_envelope(
         &mut self,
@@ -244,8 +244,9 @@ impl Operator {
             self.registers.control.envelope.key_scale = attack.key_scale;
             self.registers.control.envelope.attack_rate = attack.attack_rate;
         }
+        let key_on_code = keys.key_code.filter(|_| edges.on).unwrap_or(key_code);
         for state in states {
-            self.set_key(state, key_code);
+            self.set_key(state, key_on_code);
         }
         self.envelope.after_keys(&registers, eg_counter.is_some());
     }

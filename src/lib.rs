@@ -110,12 +110,15 @@
 //! AM sensitivity (`$B4` bits 5–4) uses slot 8, like the F-number when
 //! `$A0` lands without `$A4`. Slots 0–7 (S1 on every channel and S3 on
 //! channels 1 and 2) use the previous value. Slots 8–23 use the new one.
+//! The envelope generator sees the pitch's key code one sample after the
+//! phase generator hears the pitch.
 //!
 //! Envelope rate registers (AR, KS, D1R, D2R and RR) follow TL's slot
 //! rule with the values written a sample earlier. A key-on that
-//! reaches the envelope when `$50` is written still finds the old KS and AR
-//! on every slot, unless the write immediately preceded that key-on's `$28`
-//! on the same boundary. Then `$28` carries the new KS and AR to every slot.
+//! reaches the envelope when `$50` or a paired pitch is written still finds
+//! the old KS, AR and key code on every slot, unless the write immediately
+//! preceded that key-on's `$28` on the same boundary. Then `$28` carries
+//! the new KS, AR and key code to every slot.
 //!
 //! For the other rows in the table, compare S1 and S4 with channel 1.
 //! Channel 2 hears each write one sample later. Channels 3 and 5 hear a
@@ -171,7 +174,8 @@
 //! operators computed before that slot miss it until the next sample. The
 //! model takes every write on a boundary, so that skew is not modeled. Nor
 //! is a second write on one boundary landing behind the first, except the
-//! measured `$A0` behind its `$A4` and `$28` behind `$50` (KS/AR).
+//! measured `$A0` behind its `$A4` and `$28` behind `$50` (KS/AR) or a
+//! paired pitch write.
 //!
 //! # Not modeled
 //!
@@ -405,6 +409,19 @@ impl Opn2 {
         self.timers.status()
     }
 
+    /// Each operator's active pitch register pair on channel `index`.
+    pub(crate) fn channel_pitches(
+        &self,
+        index: usize,
+    ) -> [registers::PitchRegisters; channel::OPERATORS] {
+        let pitch = self.channels[index].pitch;
+        if index == CHANNEL_3 && self.channel3_mode != 0 {
+            self.special.with_channel_pitch(pitch)
+        } else {
+            [pitch; channel::OPERATORS]
+        }
+    }
+
     /// Runs one native sample (144 master clocks) and returns its
     /// `[left, right]` output, each the sum of the six channels' 9-bit DAC
     /// levels.
@@ -435,12 +452,7 @@ impl Opn2 {
 
         let mut output = [0; 2];
         for index in 0..CHANNELS {
-            let pitch = self.channels[index].pitch;
-            let pitches = if index == CHANNEL_3 && self.channel3_mode != 0 {
-                self.special.with_channel_pitch(pitch)
-            } else {
-                [pitch; channel::OPERATORS]
-            };
+            let pitches = self.channel_pitches(index);
             let extra_key = csm_key && index == CHANNEL_3;
             let channel = &mut self.channels[index];
             let mut panned = channel.clock(pitches, lfo, eg_counter, extra_key);

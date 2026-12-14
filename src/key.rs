@@ -19,10 +19,10 @@
 //! between the same two samples cancels the second, which keeps the line
 //! short and leaves the envelope in the register's final state.
 //!
-//! **KS/AR riding a key-on.** A `$28` written right after `$50` on one
-//! boundary carries that KS and AR with its key-on edge, for the slots whose
-//! key edge would otherwise arrive before the rate registers do (see
-//! [`crate::timing`]).
+//! **KS/AR and key code riding a key-on.** A `$28` written right after `$50`
+//! or a paired pitch write on one boundary carries that KS/AR or key code
+//! with its key-on edge, for the slots whose key edge would otherwise arrive
+//! before the rate registers or envelope key code do (see [`crate::timing`]).
 
 use crate::timing::{Delay, MAX_KEY_DELAY};
 
@@ -72,6 +72,8 @@ struct Written {
     edges: Edges,
     /// The KS and AR a key-on edge among them carries.
     attack: Option<AttackWrite>,
+    /// The key code from a same-boundary paired pitch write a key-on edge carries.
+    key_code: Option<u8>,
 }
 
 /// What the envelope sees of `$28` in one sample.
@@ -84,6 +86,9 @@ pub(crate) struct KeyInput {
     /// The KS and AR written right before the `$28` that made a key-on edge
     /// among them, on that write's boundary, for the key-on to start with.
     pub(crate) attack: Option<AttackWrite>,
+    /// The key code committed by a paired pitch write right before the `$28`
+    /// that made a key-on edge among them, on that write's boundary.
+    pub(crate) key_code: Option<u8>,
 }
 
 impl KeyInput {
@@ -94,16 +99,18 @@ impl KeyInput {
             edges: Edges::None,
             level,
             attack: None,
+            key_code: None,
         }
     }
 
-    /// Edges arriving this sample, carrying no `$50` write.
+    /// Edges arriving this sample, carrying no `$50` or paired pitch write.
     #[cfg(test)]
     pub(crate) fn edges(edges: Edges, level: bool) -> Self {
         KeyInput {
             edges,
             level,
             attack: None,
+            key_code: None,
         }
     }
 }
@@ -139,20 +146,29 @@ impl KeyLine {
     }
 
     /// A `$28` write of this operator's bit. `attack` is a `$50` KS/AR written
-    /// before it on this boundary, which a key-on edge it makes carries.
-    pub(crate) fn write(&mut self, on: bool, attack: Option<AttackWrite>) {
+    /// before it on this boundary, and `key_code` is a paired pitch write's
+    /// key code written before it on this boundary, which a key-on edge carries.
+    pub(crate) fn write(&mut self, on: bool, attack: Option<AttackWrite>, key_code: Option<u8>) {
         if on != self.register {
             self.register = on;
             self.written.edges = self.written.edges.then(on);
-            if on && attack.is_some() {
+            if on {
                 self.written.attack = attack;
+                self.written.key_code = key_code;
+            } else if self.written.edges == Edges::One(false) {
+                self.written.attack = None;
+                self.written.key_code = None;
             }
         }
     }
 
     /// Advances one sample and returns what reaches the envelope.
     pub(crate) fn clock(&mut self) -> KeyInput {
-        let Written { edges, attack } = self.line.push(std::mem::take(&mut self.written));
+        let Written {
+            edges,
+            attack,
+            key_code,
+        } = self.line.push(std::mem::take(&mut self.written));
         if let Some(last) = edges.states().last() {
             self.delivered = last;
         }
@@ -160,6 +176,7 @@ impl KeyLine {
             edges,
             level: self.delivered,
             attack,
+            key_code,
         }
     }
 }
@@ -187,12 +204,12 @@ mod tests {
     fn both_edges_take_the_lines_delay() {
         for delay in 1..=MAX_KEY_DELAY {
             let mut line = KeyLine::new(delay);
-            line.write(true, None);
+            line.write(true, None, None);
             let inputs = run(&mut line, 6);
             assert_eq!(arrivals(&inputs), [(delay, Edges::One(true))]);
             assert!(inputs[..delay].iter().all(|input| !input.level));
             assert!(inputs[delay..].iter().all(|input| input.level));
-            line.write(false, None);
+            line.write(false, None, None);
             assert_eq!(arrivals(&run(&mut line, 6)), [(delay, Edges::One(false))]);
         }
     }
@@ -200,19 +217,19 @@ mod tests {
     #[test]
     fn rewriting_the_same_state_is_no_edge() {
         let mut line = KeyLine::new(2);
-        line.write(false, None);
-        line.write(true, None);
-        line.write(true, None);
+        line.write(false, None, None);
+        line.write(true, None, None);
+        line.write(true, None, None);
         assert_eq!(arrivals(&run(&mut line, 6)), [(2, Edges::One(true))]);
     }
 
     #[test]
     fn off_then_on_between_samples_retriggers() {
         let mut line = KeyLine::new(3);
-        line.write(true, None);
+        line.write(true, None, None);
         run(&mut line, 4);
-        line.write(false, None);
-        line.write(true, None);
+        line.write(false, None, None);
+        line.write(true, None, None);
         let inputs = run(&mut line, 6);
         assert_eq!(arrivals(&inputs), [(3, Edges::Pair(false))]);
         assert!(inputs.last().expect("ran").level);
@@ -221,8 +238,8 @@ mod tests {
     #[test]
     fn on_then_off_between_samples_never_sticks() {
         let mut line = KeyLine::new(3);
-        line.write(true, None);
-        line.write(false, None);
+        line.write(true, None, None);
+        line.write(false, None, None);
         let inputs = run(&mut line, 6);
         assert_eq!(arrivals(&inputs), [(3, Edges::Pair(true))]);
         assert!(inputs.iter().all(|input| !input.level));
@@ -231,9 +248,9 @@ mod tests {
     #[test]
     fn edges_a_sample_apart_arrive_a_sample_apart() {
         let mut line = KeyLine::new(3);
-        line.write(true, None);
+        line.write(true, None, None);
         line.clock();
-        line.write(false, None);
+        line.write(false, None, None);
         let inputs = run(&mut line, 6);
         assert_eq!(
             arrivals(&inputs),
@@ -246,11 +263,11 @@ mod tests {
     fn a_third_edge_in_one_sample_cancels_the_second() {
         let mut line = KeyLine::new(2);
         for on in [true, false, true] {
-            line.write(on, None);
+            line.write(on, None, None);
         }
         assert_eq!(arrivals(&run(&mut line, 4)), [(2, Edges::One(true))]);
         for on in [false, true, false, true] {
-            line.write(on, None);
+            line.write(on, None, None);
         }
         assert_eq!(arrivals(&run(&mut line, 4)), [(2, Edges::Pair(false))]);
     }
@@ -270,21 +287,54 @@ mod tests {
             key_scale: 2,
             attack_rate: 7,
         };
-        line.write(true, Some(fast));
-        let carried: Vec<_> = run(&mut line, 3).iter().map(|input| input.attack).collect();
-        assert_eq!(carried, [None, Some(fast), None]);
-        line.write(true, Some(mid));
-        line.write(false, Some(mid));
-        line.write(false, Some(mid));
-        let carried: Vec<_> = run(&mut line, 3).iter().map(|input| input.attack).collect();
-        assert_eq!(carried, [None; 3], "a rewrite and a key-off carry nothing");
-        line.write(true, None);
-        assert!(run(&mut line, 3).iter().all(|input| input.attack.is_none()));
-        line.write(false, None);
-        line.write(true, Some(slow));
-        let inputs = run(&mut line, 3);
-        assert_eq!(inputs[1].edges, Edges::Pair(false));
-        assert_eq!(inputs[1].attack, Some(slow), "a re-key carries it");
+        line.write(true, Some(fast), Some(29));
+        let carried: Vec<_> = run(&mut line, 3)
+            .iter()
+            .map(|input| (input.attack, input.key_code))
+            .collect();
+        assert_eq!(
+            carried,
+            [(None, None), (Some(fast), Some(29)), (None, None)]
+        );
+        line.write(true, Some(mid), Some(5));
+        line.write(false, Some(mid), Some(5));
+        line.write(false, Some(mid), Some(5));
+        assert!(
+            run(&mut line, 3)
+                .iter()
+                .all(|input| input.attack.is_none() && input.key_code.is_none()),
+            "a rewrite and a key-off carry nothing"
+        );
+        // Same-boundary on -> off keeps the key-on's carry.
+        line.write(true, Some(mid), Some(14));
+        line.write(false, Some(slow), Some(3));
+        let pair = run(&mut line, 3);
+        assert_eq!(pair[1].edges, Edges::Pair(true));
+        assert_eq!((pair[1].attack, pair[1].key_code), (Some(mid), Some(14)));
+        // A third edge on -> off -> on replaces prior carry even with None.
+        line.write(true, Some(fast), Some(29));
+        line.write(false, None, None);
+        line.write(true, None, None);
+        let replaced = run(&mut line, 3);
+        assert_eq!(replaced[1].edges, Edges::One(true));
+        assert_eq!((replaced[1].attack, replaced[1].key_code), (None, None));
+        // A re-key (off -> on) carries the new key-on's values.
+        line.write(false, Some(fast), Some(1));
+        line.write(true, Some(slow), Some(27));
+        let rekey = run(&mut line, 3);
+        assert_eq!(rekey[1].edges, Edges::Pair(false));
+        assert_eq!(
+            (rekey[1].attack, rekey[1].key_code),
+            (Some(slow), Some(27)),
+            "a re-key carries it"
+        );
+        // A third edge off -> on -> off cancels the key-on and clears carry.
+        line.write(false, None, None);
+        line.write(true, Some(fast), Some(29));
+        line.write(false, None, None);
+        let cancelled = run(&mut line, 3);
+        assert_eq!(cancelled[1].edges, Edges::One(false));
+        assert_eq!((cancelled[1].attack, cancelled[1].key_code), (None, None));
     }
 
     #[test]
@@ -305,7 +355,7 @@ mod tests {
                 if roll & 3 == 0 {
                     line.clock();
                 } else {
-                    line.write(roll & 4 != 0, None);
+                    line.write(roll & 4 != 0, None, None);
                 }
                 if roll & 0xF00 == 0 {
                     let drained = run(&mut line, delay + 1);
