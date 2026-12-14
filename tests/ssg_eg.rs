@@ -1,11 +1,13 @@
 //! The eight SSG-EG shapes of the manual, heard at the output with AR 31 as
-//! the manual requires, and the two hold-to-silence shapes with a slower
-//! attack.
+//! the manual requires, plus slow attacks and key edges at cycle boundaries.
 
 mod common;
 
 #[path = "ssg_eg/release.rs"]
 mod release;
+
+#[path = "ssg_eg/slow_attack.rs"]
+mod slow_attack;
 
 #[path = "ssg_eg/turnaround.rs"]
 mod turnaround;

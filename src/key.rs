@@ -26,6 +26,16 @@
 
 use crate::timing::{Delay, MAX_KEY_DELAY};
 
+/// The key level between samples. A coincident SSG-EG restart can hold
+/// the envelope in attack for one sample after the key goes low.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum KeyState {
+    #[default]
+    Off,
+    On,
+    PendingRelease,
+}
+
 /// The edges one sample delivers to one operator, in order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Edges {

@@ -19,7 +19,7 @@
 //! feedback, halved: a full-scale modulator moves the phase ±4 cycles.
 
 use crate::envelope::{Envelope, EnvelopeRegisters, KeyEdges, total_attenuation};
-use crate::key::{AttackWrite, KeyInput};
+use crate::key::{AttackWrite, KeyInput, KeyState};
 use crate::phase::{self, Pitch};
 use crate::ssg;
 use crate::tables::ROMS;
@@ -162,9 +162,8 @@ pub(crate) struct Operator {
     rate_line: RateLine,
     /// The 20-bit phase counter.
     phase: u32,
-    /// The key state the envelope last saw: `$28` or the CSM key. Edges
-    /// are taken against it.
-    keyed: bool,
+    /// The last combined `$28` and CSM key level.
+    key: KeyState,
 }
 
 impl Operator {
@@ -221,9 +220,9 @@ impl Operator {
 
     /// An SSG-EG loop restart, a phase change and an attenuation update
     /// each consume a separate sample. Restarts and phase changes can
-    /// occur between updates. Key edges then take effect, so a release
-    /// starts stepping at the next update. A key-on, or a key-off during
-    /// attack, suppresses the current update (see [`crate::envelope`]).
+    /// occur between updates. A key-off coincident with an SSG-EG loop
+    /// restart reaches release one sample later. A key-on, or a key-off
+    /// during attack, suppresses the current update (see [`crate::envelope`]).
     ///
     /// A key-on resets the phase and uses any KS, AR and key code carried
     /// by `$28` (see [`crate::timing`]). CSM holds the operator keyed on
@@ -238,16 +237,22 @@ impl Operator {
         let registers = self.registers.control.envelope;
         let states = keys.edges.states().chain([keys.level]);
         let states = states.map(|state| state || extra_key);
-        let edges = self.key_edges(states.clone());
-        // An on/off pulse starts from an unkeyed operator. Its attack
-        // establishes the level to release later in this same sample.
-        let releasing = self.keyed && edges.off;
-        match ssg::step(&mut self.envelope, &registers, key_code, releasing) {
-            ssg::Step::Advance => self
-                .envelope
-                .before_keys(&registers, key_code, eg_counter, edges),
-            ssg::Step::RestartEnvelope => {}
-            ssg::Step::RestartEnvelopeAndPhase => self.phase = 0,
+        let initial = self.key;
+        let mut edges = self.key_edges(states.clone());
+        let step = ssg::step(&mut self.envelope, &registers, key_code, initial, edges);
+        if step.resets_phase() {
+            self.phase = 0;
+        }
+        if !step.restarts_envelope() {
+            // Complete the delayed edge after the envelope step, just like
+            // an ordinary key-off. Its level was converted last sample.
+            edges.off |= initial == KeyState::PendingRelease;
+            self.envelope
+                .before_keys(&registers, key_code, eg_counter, edges);
+        }
+        if initial == KeyState::PendingRelease {
+            self.envelope.key_off();
+            self.key = KeyState::Off;
         }
         if let Some(attack) = keys.attack.filter(|_| edges.on) {
             self.registers.control.envelope.key_scale = attack.key_scale;
@@ -255,14 +260,16 @@ impl Operator {
         }
         let key_on_code = keys.key_code.filter(|_| edges.on).unwrap_or(key_code);
         for state in states {
-            self.set_key(state, key_on_code, releasing);
+            self.set_key(state, key_on_code, initial, step);
         }
-        ssg::update_inversion(&mut self.envelope, &registers);
+        if self.key != KeyState::PendingRelease {
+            ssg::update_inversion(&mut self.envelope, &registers);
+        }
     }
 
     /// The edges the key states, applied in order, make.
     fn key_edges(&self, states: impl Iterator<Item = bool>) -> KeyEdges {
-        let mut keyed = self.keyed;
+        let mut keyed = self.key == KeyState::On;
         let mut edges = KeyEdges::default();
         for state in states {
             edges.on |= state && !keyed;
@@ -273,25 +280,36 @@ impl Operator {
     }
 
     /// Applies a key state, acting on an edge against the last one.
-    fn set_key(&mut self, key: bool, key_code: u8, release_sampled: bool) {
+    fn set_key(&mut self, on: bool, key_code: u8, initial: KeyState, step: ssg::Step) {
         let registers = &self.registers.control.envelope;
-        if key && !self.keyed {
+        if on && self.key != KeyState::On {
             self.envelope.key_on(registers, key_code);
             self.phase = 0;
-        } else if !key && self.keyed {
-            if !release_sampled {
+            self.key = KeyState::On;
+        } else if !on && self.key == KeyState::On {
+            // An on/off pulse starts from an unkeyed operator. Its attack
+            // established the level to release during this sample.
+            if initial != KeyState::On {
                 self.envelope.attenuation = self.envelope.output(registers);
             }
-            self.envelope.key_off();
+            if step.restarts_envelope() {
+                self.key = KeyState::PendingRelease;
+            } else {
+                self.envelope.key_off();
+                self.key = KeyState::Off;
+            }
         }
-        self.keyed = key;
     }
 
     /// This sample's output for a modulation input (in sine-unit phase
     /// steps, before halving) and the channel's AM attenuation.
     pub(crate) fn output(&self, modulation: i32, am: u16) -> i32 {
         let registers = &self.registers.control.envelope;
-        let envelope = self.envelope.output(registers);
+        let envelope = if self.key == KeyState::PendingRelease {
+            self.envelope.attenuation
+        } else {
+            self.envelope.output(registers)
+        };
         let scale = &self.registers.scale;
         let attenuation = total_attenuation(envelope, scale.total_level, scale.am_enabled, am);
         let phase = phase::phase_output(self.phase).wrapping_add_signed(modulation >> 1);
@@ -386,6 +404,41 @@ mod tests {
     }
 
     #[test]
+    fn loop_restart_defers_release_once_and_allows_an_immediate_retrigger() {
+        use crate::envelope::Phase;
+        use crate::key::Edges;
+
+        for shape in [0x08, 0x0A, 0x0C, 0x0E] {
+            let mut op = Operator::default();
+            op.write(0x5, 20);
+            op.write(0x9, shape);
+            op.take_up_all();
+            op.clock_envelope(KeyInput::held(true), false, 0, None);
+            op.envelope.attenuation = 0x200;
+            let heard = op.envelope.output(&op.registers.control.envelope);
+            op.clock_envelope(KeyInput::edges(Edges::One(false), false), false, 0, None);
+            assert_eq!(op.key, KeyState::PendingRelease);
+            assert_eq!(op.envelope.phase, Phase::Attack);
+            assert_eq!(op.envelope.attenuation, heard);
+
+            let retrigger = op;
+            op.clock_envelope(KeyInput::held(false), false, 0, Some(0));
+            assert_eq!(op.key, KeyState::Off);
+            assert_eq!(op.envelope.phase, Phase::Release);
+            assert_eq!(op.envelope.attenuation, heard);
+            for csm in [false, true] {
+                let mut rekey = retrigger;
+                rekey.clock_envelope(KeyInput::held(!csm), csm, 0, Some(0));
+                assert_eq!(rekey.key, KeyState::On);
+                assert_eq!(rekey.envelope.phase, Phase::Attack);
+                assert_eq!(rekey.envelope.attenuation, heard);
+                rekey.clock_envelope(KeyInput::held(true), false, 0, None);
+                assert_eq!(rekey.key, KeyState::On);
+            }
+        }
+    }
+
+    #[test]
     fn one_sample_on_off_pulse_releases_the_level_established_by_its_attack() {
         use crate::envelope::Phase;
         use crate::key::Edges;
@@ -399,7 +452,7 @@ mod tests {
             let pulse = KeyInput::edges(Edges::Pair(true), false);
             operator.clock_envelope(pulse, false, 0, Some(0));
 
-            assert!(!operator.keyed);
+            assert_eq!(operator.key, KeyState::Off);
             assert_eq!(operator.envelope.phase, Phase::Release);
             assert_eq!(
                 operator.envelope.attenuation, release_level,

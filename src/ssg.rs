@@ -13,8 +13,8 @@
 //!   passed 0x200 after the rate update and key edges. In attack, decay or
 //!   sustain it flips the inversion flag. With HOLD the flag stays set once
 //!   it flips. The operator uses the new inversion for this sample.
-//! - At the start of the next sample, a level at or above 0x200 goes silent
-//!   in release. Outside attack, HOLD freezes the cycle. Without HOLD, the
+//! - In release a level at or above 0x200 goes silent unless key-on
+//!   retraces it. Outside attack, HOLD freezes the cycle. Without HOLD, the
 //!   envelope restarts. AR 31 completes that attack at once. The phase
 //!   counter also restarts unless ALT is set. The next phase change or
 //!   attenuation update must wait another sample (see [`crate::envelope`]).
@@ -26,8 +26,8 @@
 //!   0x3FF. That gives the manual's drawn hold shapes, which end silent when
 //!   the held output is not inverted and at full level when it is.
 //! - Hold and the loop restart act only outside attack (see below).
-//! - Nothing else happens at or past 0x200: the phase counter runs on, and
-//!   a loop starts its attack from the level it reached, unclamped.
+//! - A loop starts its attack from the level it reached. Phase continues
+//!   in alternating loops and restarts in the other two loop shapes.
 //! - For a keyed operator going into release, determine cycle end from
 //!   the entering attenuation. Then take the heard level, including any
 //!   inversion, before the silence clamp, sustain comparison and this
@@ -43,14 +43,18 @@
 //! and the "noise spike" between repetitions of `$0A` and `$0E` is that
 //! toggling while a slow attack holds the level above 0x200. The sample the
 //! level drops under 0x200 fixes the inversion for that repetition, so the
-//! outcome varies from run to run. The notes give the exact hold and loop
-//! conditions only as emulator code. This model's rule: with ALT, the flag
-//! toggles outside release, while hold and the loop restart wait until the
-//! attack has brought the level under 0x200. That reproduces black-box
-//! measurements at AR 20: `$09` and `$0F` both attack smoothly to the peak
-//! and then decay to silence. Were hold to act during attack as well, both
-//! would stay silent, because a key-on from silence starts at 0x3FF. With
-//! AR 31 the attack ends the sample it starts, and none of this applies.
+//! outcome varies from run to run. Aligned black-box measurements give
+//! three more rules for attenuation at or above `0x200`.
+//!
+//! - Hold waits for the attack to finish. The ALT flag still changes.
+//! - In a loop, shapes `$08` and `$0C` reset the phase counter on every
+//!   attack sample. All four loop shapes jump to full level if the
+//!   effective attack rate rises to 62 or 63 while still in this band.
+//! - When a key-off coincides with a loop restart, inversion stops and
+//!   the key goes low immediately. The envelope finishes the restart
+//!   before entering release on the next sample.
+//!
+//! With AR 31 the attack ends on the sample it starts.
 //!
 //! **Turnaround.** At AR 31, shapes `$0A` and `$0E` can reflect 0x200 to
 //! zero for just the sample that reaches the bottom. The loop restarts on
@@ -59,7 +63,8 @@
 //! report a roughly 16-sample transient. Its duration on hardware is still
 //! open.
 
-use crate::envelope::{Envelope, EnvelopeRegisters, Phase};
+use crate::envelope::{Envelope, EnvelopeRegisters, INSTANT_ATTACK, KeyEdges, Phase};
+use crate::key::KeyState;
 use crate::tables::MAX_ATTENUATION;
 
 const CYCLE_END: u16 = 0x200;
@@ -89,10 +94,25 @@ pub(crate) fn output_inverted(envelope: &Envelope, registers: &EnvelopeRegisters
 pub(crate) enum Step {
     /// Apply the ordinary envelope logic for this sample.
     Advance,
+    /// Apply the ordinary envelope logic, resetting the phase counter.
+    AdvanceAndResetPhase,
     /// Re-enter attack and keep the phase counter running (ALT).
     RestartEnvelope,
     /// Re-enter attack and reset the phase counter.
     RestartEnvelopeAndPhase,
+}
+
+impl Step {
+    pub(crate) fn resets_phase(self) -> bool {
+        matches!(
+            self,
+            Self::AdvanceAndResetPhase | Self::RestartEnvelopeAndPhase
+        )
+    }
+
+    pub(crate) fn restarts_envelope(self) -> bool {
+        matches!(self, Self::RestartEnvelope | Self::RestartEnvelopeAndPhase)
+    }
 }
 
 /// A simultaneous key-off changes the level seen by the envelope update.
@@ -101,28 +121,39 @@ pub(crate) fn step(
     envelope: &mut Envelope,
     registers: &EnvelopeRegisters,
     key_code: u8,
-    releasing: bool,
+    key: KeyState,
+    edges: KeyEdges,
 ) -> Step {
     let at_cycle_end = envelope.attenuation >= CYCLE_END;
+    let releasing = key == KeyState::On && edges.off;
     if releasing {
         envelope.attenuation = envelope.output(registers);
     }
-    if !enabled(registers) || !at_cycle_end {
-        return Step::Advance;
-    }
-    if envelope.phase == Phase::Release {
-        envelope.attenuation = MAX_ATTENUATION;
+    if !enabled(registers) || !at_cycle_end || envelope.phase == Phase::Release {
         return Step::Advance;
     }
     let (alternate, hold) = (registers.ssg & ALTERNATE != 0, registers.ssg & HOLD != 0);
-    if envelope.phase == Phase::Attack {
-        return Step::Advance;
-    }
     if hold {
+        if envelope.phase == Phase::Attack {
+            return Step::Advance;
+        }
         if !output_inverted(envelope, registers) {
             envelope.attenuation = MAX_ATTENUATION;
         }
         return Step::Advance;
+    }
+    // A slow attack continues toward the threshold. Only the phase
+    // counter can restart during that interval. A new key-off still
+    // samples the loop restart, but its delayed completion cannot do so.
+    let continuing_attack = envelope.phase == Phase::Attack
+        && !releasing
+        && registers.rate(Phase::Attack, key_code) < INSTANT_ATTACK;
+    if key != KeyState::On || continuing_attack {
+        return if alternate {
+            Step::Advance
+        } else {
+            Step::AdvanceAndResetPhase
+        };
     }
     envelope.enter_attack(registers, key_code);
     if alternate {
@@ -133,7 +164,8 @@ pub(crate) fn step(
 }
 
 /// Sample ALT after the envelope and key edges, before computing the output.
-/// A key-off on the threshold sample has already entered release.
+/// A key-off stops inversion even if a loop restart delays release.
+/// The caller skips this step during that one pending sample.
 pub(crate) fn update_inversion(envelope: &mut Envelope, registers: &EnvelopeRegisters) {
     if enabled(registers)
         && registers.ssg & ALTERNATE != 0
@@ -203,7 +235,13 @@ mod tests {
         let mut restarts = 0;
         let mut outputs = Vec::with_capacity(samples);
         for sample in 0..samples {
-            let ssg = step(&mut envelope, &registers, 0, false);
+            let ssg = step(
+                &mut envelope,
+                &registers,
+                0,
+                KeyState::On,
+                KeyEdges::default(),
+            );
             if ssg == Step::RestartEnvelopeAndPhase {
                 restarts += 1;
             }
@@ -214,7 +252,7 @@ mod tests {
             } else {
                 None
             };
-            if ssg == Step::Advance {
+            if !ssg.restarts_envelope() {
                 envelope.clock(&registers, 0, eg_counter);
             }
             update_inversion(&mut envelope, &registers);
@@ -378,7 +416,19 @@ mod tests {
         envelope.attenuation = 0x80;
         let heard = envelope.output(&registers);
         assert_eq!(heard, 0x180);
-        assert_eq!(step(&mut envelope, &registers, 0, true), Step::Advance);
+        assert_eq!(
+            step(
+                &mut envelope,
+                &registers,
+                0,
+                KeyState::On,
+                KeyEdges {
+                    on: false,
+                    off: true
+                }
+            ),
+            Step::Advance
+        );
         envelope.key_off();
         assert_eq!(envelope.output(&registers), heard);
         assert_eq!(envelope.phase, Phase::Release);
@@ -392,8 +442,53 @@ mod tests {
             attenuation: 0x200,
             ssg_toggled: false,
         };
-        assert_eq!(step(&mut envelope, &registers, 0, false), Step::Advance);
+        assert_eq!(
+            step(
+                &mut envelope,
+                &registers,
+                0,
+                KeyState::Off,
+                KeyEdges::default()
+            ),
+            Step::Advance
+        );
+        envelope.clock(&registers, 0, None);
         assert_eq!(envelope.attenuation, MAX_ATTENUATION);
+    }
+
+    #[test]
+    fn non_alt_loop_modes_reset_phase_during_attack_above_cycle_end() {
+        for (ssg, expected) in [
+            (0x08, Step::AdvanceAndResetPhase),
+            (0x0C, Step::AdvanceAndResetPhase),
+            (0x0A, Step::Advance),
+            (0x0E, Step::Advance),
+            (0x09, Step::Advance),
+            (0x0D, Step::Advance),
+        ] {
+            let regs = with_attack(ssg, 20);
+            let mut envelope = Envelope {
+                phase: Phase::Attack,
+                attenuation: CYCLE_END,
+                ssg_toggled: false,
+            };
+            assert_eq!(
+                step(&mut envelope, &regs, 0, KeyState::On, KeyEdges::default()),
+                expected,
+                "SSG ${ssg:02X} keyed attack"
+            );
+            assert_eq!(
+                step(
+                    &mut envelope,
+                    &regs,
+                    0,
+                    KeyState::PendingRelease,
+                    KeyEdges::default()
+                ),
+                expected,
+                "SSG ${ssg:02X} unkeyed attack sample"
+            );
+        }
     }
 
     #[test]
@@ -443,7 +538,16 @@ mod tests {
         update_inversion(&mut envelope, &registers);
         assert!(envelope.ssg_toggled, "the attack starts past the cycle end");
         assert!(!output_inverted(&envelope, &registers));
-        assert_eq!(step(&mut envelope, &registers, 0, false), Step::Advance);
+        assert_eq!(
+            step(
+                &mut envelope,
+                &registers,
+                0,
+                KeyState::On,
+                KeyEdges::default()
+            ),
+            Step::Advance
+        );
         assert_eq!(envelope.phase, Phase::Attack);
         assert_eq!(envelope.attenuation, MAX_ATTENUATION, "not frozen yet");
         update_inversion(&mut envelope, &registers);
@@ -502,7 +606,7 @@ mod tests {
                 ssg_toggled: false,
             };
             assert_eq!(
-                step(&mut envelope, &regs, 0, false),
+                step(&mut envelope, &regs, 0, KeyState::On, KeyEdges::default()),
                 expected,
                 "SSG ${ssg:02X}"
             );
