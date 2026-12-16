@@ -234,6 +234,17 @@ impl<T: Copy + Default, const N: usize> Delay<T, N> {
         }
     }
 
+    /// The internal delay slots, newest first, for state snapshots.
+    pub(crate) fn held(&self) -> &[T; N] {
+        &self.held
+    }
+
+    /// Reconstructs a delay of `samples` with explicit slot contents.
+    pub(crate) fn from_held(samples: usize, held: [T; N]) -> Self {
+        assert!(samples <= N, "a delay of {samples} exceeds its {N} slots");
+        Delay { samples, held }
+    }
+
     /// Takes this sample's value and returns the one from `samples` samples
     /// ago.
     pub(crate) fn push(&mut self, value: T) -> T {

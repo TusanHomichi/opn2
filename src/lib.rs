@@ -212,12 +212,14 @@ mod registers;
 mod resample;
 mod resample_sinc;
 mod ssg;
+mod state;
 mod tables;
 mod timer;
 mod timing;
 
 pub use inspect::{ChannelState, EnvelopePhase, LfoState, OperatorState, TimerState};
 pub use resample::ResampleMode;
+pub use state::{STATE_SIZE, StateError};
 
 use channel::Channel;
 use lfo::Lfo;
@@ -412,6 +414,29 @@ impl Opn2 {
         *self = Self::power_on(self.variant, self.master_clock_hz);
         self.channel_mute_mask = mute_mask;
         self.resampler = Resampler::new(resample_mode);
+    }
+
+    /// Serializes the complete chip state into a deterministic [`STATE_SIZE`]-byte
+    /// snapshot that can be restored with [`Opn2::load_state`].
+    pub fn save_state(&self) -> [u8; STATE_SIZE] {
+        let mut out = [0u8; STATE_SIZE];
+        state::save_into(self, &mut out).expect("fixed array matches STATE_SIZE");
+        out
+    }
+
+    /// Writes the complete chip state into `out` (which must have length
+    /// [`STATE_SIZE`]).
+    pub fn save_state_into(&self, out: &mut [u8]) -> Result<(), StateError> {
+        state::save_into(self, out)
+    }
+
+    /// Restores the complete chip state from a snapshot produced by
+    /// [`Opn2::save_state`] or [`Opn2::save_state_into`].
+    ///
+    /// On error, `self` is left unchanged.
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), StateError> {
+        *self = state::load(data)?;
+        Ok(())
     }
 
     /// The DAC variant.
