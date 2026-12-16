@@ -96,7 +96,7 @@
 use crate::CHANNELS;
 use crate::key::{KeyLine, KeyState};
 use crate::lfo::{LfoOutput, am_attenuation, vibrato};
-use crate::operator::Operator;
+use crate::operator::{OpCache, Operator};
 use crate::phase::Pitch;
 use crate::registers::PitchRegisters;
 use crate::timing::{CHANNEL_TIMING, Delay, Input, MAX_FM_LATCH, MAX_OUTPUT_DELAY};
@@ -201,57 +201,71 @@ pub(crate) struct Panned {
 }
 
 /// One channel's registers and running state.
+///
+/// Hot steady-state synthesis fields sit at the front of the struct for cache
+/// locality; cold write-latency pipeline fields follow.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Channel {
-    /// Which channel this is, 0..6, which fixes its operators' slots.
-    pub(crate) index: usize,
+    /// Operators S1..S4.
     pub(crate) operators: [Operator; OPERATORS],
-    /// The pitch from `$A0`/`$A4`.
-    pub(crate) pitch: PitchRegisters,
-    pub(crate) algorithm: u8,
-    /// `$B0`'s algorithm a sample ago, used for modulators and carrier bits
-    /// whose slots are still before [`Input::Scale`]'s first slot.
-    pub(crate) previous_algorithm: u8,
-    /// FB as `$B0` last set it.
-    pub(crate) feedback: u8,
-    pub(crate) left: bool,
-    pub(crate) right: bool,
-    pub(crate) ams: u8,
-    /// `$B4`'s AMS a sample ago, for slots before [`Input::Pitch`] (slot 8).
-    pub(crate) previous_ams: u8,
-    pub(crate) pms: u8,
-    /// `$B4`'s PMS a sample ago, aligned with AMS and pitch on [`Input::Pitch`] (slot 8).
-    pub(crate) previous_pms: u8,
-    /// Each operator's `$28` key bit and the edges on their way to it.
-    pub(crate) keys: [KeyLine; OPERATORS],
-    /// Each operator's pitch a sample ago, for the slots that take it late.
-    pub(crate) previous_pitches: [Pitch; OPERATORS],
-    /// Each operator's key code from the previous sample's heard pitch:
-    /// the envelope generator sees key code one sample after the phase
-    /// generator does (black-box measurement on all 24 slots).
-    pub(crate) envelope_key_codes: [u8; OPERATORS],
-    /// `$B0`'s FB a sample ago.
-    pub(crate) previous_feedback: u8,
-    /// The CSM key a sample ago.
-    pub(crate) previous_extra_key: bool,
-    /// S1's last two outputs, newest first.
-    pub(crate) feedback_history: [i32; 2],
+    /// Precomputed per-operator steady-state constants (`tl_shifted`, `am_mask`,
+    /// `sustain_cmp`, effective rates). Cache-only; rebuilt when settling.
+    pub(crate) op_cache: [OpCache; OPERATORS],
+    /// Precomputed 20-bit phase increments for settled operators.
+    pub(crate) cached_inc: [u32; OPERATORS],
     /// Every operator's output from the previous sample.
     pub(crate) previous: [i32; OPERATORS],
+    /// S1's last two outputs, newest first.
+    pub(crate) feedback_history: [i32; 2],
     /// The FM output latch: 9-bit levels on their way to the pan stage.
     pub(crate) latch: Delay<i32, MAX_FM_LATCH>,
     /// The panned level on its way to the DAC, holding a silent level with
     /// the power-on pan bits from power-on.
     pub(crate) panned: Delay<Panned, MAX_OUTPUT_DELAY>,
+    /// Which channel this is, 0..6, which fixes its operators' slots.
+    pub(crate) index: usize,
+    pub(crate) algorithm: u8,
+    /// FB as `$B0` last set it.
+    pub(crate) feedback: u8,
+    pub(crate) left: bool,
+    pub(crate) right: bool,
+    pub(crate) ams: u8,
+    pub(crate) pms: u8,
     /// Samples remaining until all write-latency pipelines are guaranteed
-    /// settled (0 enables the steady-state fast path; cache-only, not part of
-    /// hardware state).
+    /// settled (0 enables the steady-state fast path; cache-only).
     pub(crate) settle_remaining: u8,
     /// `lfo.pm_step` for which `cached_inc` was computed (`u8::MAX` when
     /// invalidated; cache-only).
     pub(crate) cached_pm_step: u8,
-    /// Precomputed 20-bit phase increments for settled operators.
-    pub(crate) cached_inc: [u32; OPERATORS],
+    /// Bitmask of operators with SSG-EG enabled (`registers.ssg & 8 != 0`).
+    pub(crate) ssg_mask: u8,
+    /// Bitmask of operators needing envelope checks on non-update samples.
+    pub(crate) env_watch_mask: u8,
+    /// Each operator's key code from the previous sample's heard pitch:
+    /// the envelope generator sees key code one sample after the phase
+    /// generator does (black-box measurement on all 24 slots).
+    pub(crate) envelope_key_codes: [u8; OPERATORS],
+    /// Each operator's pitch a sample ago, for the slots that take it late.
+    pub(crate) previous_pitches: [Pitch; OPERATORS],
+    // --- Cold write-latency pipeline state (touched only while settling) ---
+    /// The pitch from `$A0`/`$A4`.
+    pub(crate) pitch: PitchRegisters,
+    /// `$B0`'s algorithm a sample ago, used for modulators and carrier bits
+    /// whose slots are still before [`Input::Scale`]'s first slot.
+    pub(crate) previous_algorithm: u8,
+    /// `$B4`'s AMS a sample ago, for slots before [`Input::Pitch`] (slot 8).
+    pub(crate) previous_ams: u8,
+    /// `$B4`'s PMS a sample ago, aligned with AMS and pitch on [`Input::Pitch`] (slot 8).
+    pub(crate) previous_pms: u8,
+    /// `$B0`'s FB a sample ago.
+    pub(crate) previous_feedback: u8,
+    /// The CSM key a sample ago.
+    pub(crate) previous_extra_key: bool,
+    /// Each operator's `$28` key bit and the edges on their way to it.
+    pub(crate) keys: [KeyLine; OPERATORS],
+    /// TDM slot (0..24) at which the latest mid-sample register write landed
+    /// on this channel (0 for sample-boundary writes; reset at end of sample).
+    pub(crate) boundary_slot: u8,
 }
 
 /// `$B4` as reset leaves it: every register clears except the pan bits,
@@ -295,10 +309,33 @@ impl Channel {
             settle_remaining: SETTLE_SAMPLES,
             cached_pm_step: u8::MAX,
             cached_inc: [0; OPERATORS],
+            op_cache: [OpCache::default(); OPERATORS],
+            ssg_mask: 0,
+            env_watch_mask: 0x0F,
+            boundary_slot: 0,
         };
         channel.write_output(RESET_OUTPUT);
         channel.panned = Delay::filled(timing.output_delay, channel.pan(0));
         channel
+    }
+
+    /// Rebuilds per-operator steady-state caches when a channel finishes settling.
+    fn refresh_settled_cache(&mut self) {
+        let mut ssg_mask = 0u8;
+        let mut watch_mask = 0u8;
+        for i in 0..OPERATORS {
+            let op = &self.operators[i];
+            self.op_cache[i] = op.build_cache(self.envelope_key_codes[i]);
+            let has_ssg = op.registers.control.envelope.ssg & 8 != 0;
+            if has_ssg {
+                ssg_mask |= 1u8 << i;
+                watch_mask |= 1u8 << i;
+            } else if op.envelope.needs_non_update_check() {
+                watch_mask |= 1u8 << i;
+            }
+        }
+        self.ssg_mask = ssg_mask;
+        self.env_watch_mask = watch_mask;
     }
 
     /// Marks this channel's write-latency pipelines as active after any
@@ -307,6 +344,34 @@ impl Channel {
     pub(crate) fn mark_unsettled(&mut self) {
         self.settle_remaining = SETTLE_SAMPLES;
         self.cached_pm_step = u8::MAX;
+    }
+
+    /// Marks this channel unsettled with a mid-sample TDM write slot (`0..24`).
+    #[inline]
+    pub(crate) fn mark_unsettled_at_slot(&mut self, slot: u8) {
+        self.mark_unsettled();
+        self.boundary_slot = self.boundary_slot.max(slot);
+    }
+
+    /// Holds all four operators' phase counters at 0 (`$21` bit 3 test mode).
+    #[inline]
+    pub(crate) fn freeze_phase_zero(&mut self) {
+        for op in &mut self.operators {
+            op.phase = 0;
+        }
+    }
+
+    /// Forces non-attack envelopes back toward attack cycling (`$21` bit 5 test mode).
+    #[inline]
+    pub(crate) fn clamp_eg_test(&mut self) {
+        use crate::envelope::Phase;
+        for op in &mut self.operators {
+            if matches!(op.envelope.phase, Phase::Sustain | Phase::Release) {
+                op.envelope.phase = Phase::Attack;
+                op.envelope.attenuation = 0;
+            }
+        }
+        self.env_watch_mask = 0x0F;
     }
 
     /// Whether every write-latency pipeline on this channel has drained.
@@ -371,9 +436,12 @@ impl Channel {
         extra_key: bool,
     ) -> Panned {
         // Each operator computes with the inputs that reach it this sample,
-        // and with the rest as they stood a sample ago.
+        // and with the rest as they stood a sample ago. Mid-sample writes
+        // shift the slot cutoff forward by `boundary_slot`.
         let channel = self.index;
-        let at_once = |operator, input: Input| input.reaches_at_once(slot(channel, operator));
+        let skew = usize::from(self.boundary_slot);
+        let at_once =
+            |operator, input: Input| slot(channel, operator) >= input.first_slot_index() + skew;
         for (index, operator) in self.operators.iter_mut().enumerate() {
             operator.take_up(|input| at_once(index, input));
         }
@@ -450,6 +518,7 @@ impl Channel {
         self.previous_pms = self.pms;
         self.previous_extra_key = extra_key;
         self.pitch.end_boundary();
+        self.boundary_slot = 0;
         if extra_key
             || self
                 .operators
@@ -459,6 +528,9 @@ impl Channel {
             self.settle_remaining = self.settle_remaining.max(2);
         } else {
             self.settle_remaining = self.settle_remaining.saturating_sub(1);
+            if self.settle_remaining == 0 {
+                self.refresh_settled_cache();
+            }
         }
         self.cached_pm_step = u8::MAX;
         let computed = mix(current, carriers);
@@ -470,70 +542,116 @@ impl Channel {
     /// and no CSM key trigger is active. Bit-for-bit identical to [`Self::clock`].
     #[inline]
     pub(crate) fn clock_settled(&mut self, lfo: LfoOutput, eg_counter: Option<u16>) -> Panned {
-        for index in 0..OPERATORS {
-            self.operators[index]
-                .clock_envelope_settled(self.envelope_key_codes[index], eg_counter);
+        let ssg_mask = self.ssg_mask;
+        if eg_counter.is_some() {
+            let mut watch = ssg_mask;
+            for index in 0..OPERATORS {
+                let bit = 1u8 << index;
+                if ssg_mask & bit == 0 {
+                    let cache = self.op_cache[index];
+                    if self.operators[index].envelope.clock_settled_no_ssg_cached(
+                        cache.rates,
+                        cache.sustain_cmp,
+                        eg_counter,
+                    ) {
+                        watch |= bit;
+                    }
+                } else {
+                    self.operators[index]
+                        .clock_envelope_settled_ssg(self.envelope_key_codes[index], eg_counter);
+                }
+            }
+            self.env_watch_mask = watch;
+        } else if self.env_watch_mask != 0 {
+            let mut watch = self.env_watch_mask;
+            for index in 0..OPERATORS {
+                let bit = 1u8 << index;
+                if watch & bit == 0 {
+                    continue;
+                }
+                if ssg_mask & bit == 0 {
+                    let cache = self.op_cache[index];
+                    if !self.operators[index].envelope.clock_settled_no_ssg_cached(
+                        cache.rates,
+                        cache.sustain_cmp,
+                        None,
+                    ) {
+                        watch &= !bit;
+                    }
+                } else {
+                    self.operators[index]
+                        .clock_envelope_settled_ssg(self.envelope_key_codes[index], None);
+                }
+            }
+            self.env_watch_mask = watch;
         }
 
-        let am = am_attenuation(lfo, self.ams);
+        let am = if self.ams == 0 {
+            0
+        } else {
+            am_attenuation(lfo, self.ams)
+        };
         let [p0, p1, _, _] = self.previous;
         let fb = self.feedback_input(self.feedback);
-        let c0 = self.operators[0].output_settled(fb, am);
+        let c0 = self.operators[0].output_cached(fb, am, &self.op_cache[0], ssg_mask & 1 != 0);
 
         #[inline]
         fn clip_add(sum: i32, out: i32) -> i32 {
             (sum + (out >> CARRIER_SHIFT)).clamp(LEVEL_MIN, LEVEL_MAX)
         }
 
+        let s1_ssg = ssg_mask & 2 != 0;
+        let s2_ssg = ssg_mask & 4 != 0;
+        let s3_ssg = ssg_mask & 8 != 0;
         let (c1, c2, c3, computed) = match self.algorithm {
             0 => {
-                let c2 = self.operators[2].output_settled(p1, am);
-                let c1 = self.operators[1].output_settled(c0, am);
-                let c3 = self.operators[3].output_settled(c2, am);
+                let c2 = self.operators[2].output_cached(p1, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(c0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(c2, am, &self.op_cache[3], s3_ssg);
                 (c1, c2, c3, clip_add(0, c3))
             }
             1 => {
-                let c2 = self.operators[2].output_settled(p0 + p1, am);
-                let c1 = self.operators[1].output_settled(0, am);
-                let c3 = self.operators[3].output_settled(c2, am);
+                let c2 = self.operators[2].output_cached(p0 + p1, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(c2, am, &self.op_cache[3], s3_ssg);
                 (c1, c2, c3, clip_add(0, c3))
             }
             2 => {
-                let c2 = self.operators[2].output_settled(p1, am);
-                let c1 = self.operators[1].output_settled(0, am);
-                let c3 = self.operators[3].output_settled(c0 + c2, am);
+                let c2 = self.operators[2].output_cached(p1, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(c0 + c2, am, &self.op_cache[3], s3_ssg);
                 (c1, c2, c3, clip_add(0, c3))
             }
             3 => {
-                let c2 = self.operators[2].output_settled(0, am);
-                let c1 = self.operators[1].output_settled(c0, am);
-                let c3 = self.operators[3].output_settled(p1 + c2, am);
+                let c2 = self.operators[2].output_cached(0, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(c0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(p1 + c2, am, &self.op_cache[3], s3_ssg);
                 (c1, c2, c3, clip_add(0, c3))
             }
             4 => {
-                let c2 = self.operators[2].output_settled(0, am);
-                let c1 = self.operators[1].output_settled(c0, am);
-                let c3 = self.operators[3].output_settled(c2, am);
+                let c2 = self.operators[2].output_cached(0, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(c0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(c2, am, &self.op_cache[3], s3_ssg);
                 (c1, c2, c3, clip_add(clip_add(0, c1), c3))
             }
             5 => {
-                let c2 = self.operators[2].output_settled(p0, am);
-                let c1 = self.operators[1].output_settled(c0, am);
-                let c3 = self.operators[3].output_settled(c0, am);
+                let c2 = self.operators[2].output_cached(p0, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(c0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(c0, am, &self.op_cache[3], s3_ssg);
                 let sum = clip_add(clip_add(clip_add(0, c2), c1), c3);
                 (c1, c2, c3, sum)
             }
             6 => {
-                let c2 = self.operators[2].output_settled(0, am);
-                let c1 = self.operators[1].output_settled(c0, am);
-                let c3 = self.operators[3].output_settled(0, am);
+                let c2 = self.operators[2].output_cached(0, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(c0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(0, am, &self.op_cache[3], s3_ssg);
                 let sum = clip_add(clip_add(clip_add(0, c2), c1), c3);
                 (c1, c2, c3, sum)
             }
             _ => {
-                let c2 = self.operators[2].output_settled(0, am);
-                let c1 = self.operators[1].output_settled(0, am);
-                let c3 = self.operators[3].output_settled(0, am);
+                let c2 = self.operators[2].output_cached(0, am, &self.op_cache[2], s2_ssg);
+                let c1 = self.operators[1].output_cached(0, am, &self.op_cache[1], s1_ssg);
+                let c3 = self.operators[3].output_cached(0, am, &self.op_cache[3], s3_ssg);
                 let sum = clip_add(clip_add(clip_add(clip_add(0, c0), c2), c1), c3);
                 (c1, c2, c3, sum)
             }
@@ -568,7 +686,8 @@ impl Channel {
     /// Sample the routing register when the signal reaches a pipeline
     /// stage. A slot past the end of this sample already sees the write.
     fn algorithm_at(&self, slot: usize) -> usize {
-        usize::from(if Input::Scale.reaches_at_once(slot) {
+        let cutoff = Input::Scale.first_slot_index() + usize::from(self.boundary_slot);
+        usize::from(if slot >= cutoff {
             self.algorithm
         } else {
             self.previous_algorithm

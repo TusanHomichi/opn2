@@ -240,6 +240,12 @@ pub const NTSC_MASTER_CLOCK_HZ: u32 = 7_670_454;
 /// The PAL Mega Drive's FM clock: 53.203424 MHz divided by 7.
 pub const PAL_MASTER_CLOCK_HZ: u32 = 7_600_489;
 
+/// Master clocks per internal operator TDM slot (24 slots per native sample).
+pub const MASTER_CLOCKS_PER_SLOT: u32 = 6;
+
+/// Number of internal operator TDM slots per native sample.
+pub const SLOTS_PER_SAMPLE: u8 = 24;
+
 /// Master clocks per native sample: 24 operator slots of 6 clocks each.
 pub const MASTER_CLOCKS_PER_SAMPLE: u32 = 144;
 
@@ -288,25 +294,36 @@ const LADDER_NEGATIVE_STEP: i32 = 3;
 /// The discrete ladder's sign rail on a side whose pan bit is clear.
 const LADDER_MUTED_RAIL: i32 = 4;
 
-/// Which OPN2 the model's DAC follows.
+/// Which OPN2 silicon variant the model follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChipVariant {
-    /// The original YM2612, with its discrete 9-bit DAC ladder and its
-    /// crossover step at zero.
+    /// The original discrete YM2612 (Mega Drive Model 1): discrete 9-bit DAC
+    /// ladder with crossover distortion, and status mirrored across ports 0–3.
     Ym2612Discrete,
-    /// The YM3438 (and the ASIC versions of it), with a linear 9-bit DAC.
+    /// Standalone CMOS YM3438: linear 9-bit DAC without crossover distortion,
+    /// and status readable only on port 0 (ports 1–3 return 0).
     Ym3438Cmos,
+    /// Integrated ASIC OPN2C (Mega Drive / Genesis Model 2): linear CMOS 9-bit
+    /// DAC like [`ChipVariant::Ym3438Cmos`], with status mirrored across ports
+    /// 0–3 like [`ChipVariant::Ym2612Discrete`].
+    Ym3438Asic,
 }
 
 impl ChipVariant {
+    /// Whether this variant uses the discrete YM2612 ladder DAC.
+    #[inline]
+    pub(crate) const fn is_discrete_dac(self) -> bool {
+        matches!(self, ChipVariant::Ym2612Discrete)
+    }
+
     /// The DAC output for a channel's signed 9-bit level on one side,
     /// `panned` when that side's pan bit is set.
     #[inline]
     fn dac_output(self, level: i32, panned: bool) -> i32 {
         let non_negative = level >= 0;
         match (self, panned) {
-            (ChipVariant::Ym3438Cmos, true) => level,
-            (ChipVariant::Ym3438Cmos, false) => 0,
+            (ChipVariant::Ym3438Cmos | ChipVariant::Ym3438Asic, true) => level,
+            (ChipVariant::Ym3438Cmos | ChipVariant::Ym3438Asic, false) => 0,
             (ChipVariant::Ym2612Discrete, true) if non_negative => level + LADDER_POSITIVE_STEP,
             (ChipVariant::Ym2612Discrete, true) => level - LADDER_NEGATIVE_STEP,
             (ChipVariant::Ym2612Discrete, false) if non_negative => LADDER_MUTED_RAIL,
@@ -350,6 +367,10 @@ pub(crate) struct Core {
     pub(crate) channel_mute_mask: u8,
     /// When true, data port writes arriving while the busy flag is high are ignored.
     pub(crate) drop_writes_while_busy: bool,
+    /// Undocumented LSI FM test register (`$21`, bank 0).
+    pub(crate) test_21: u8,
+    /// Undocumented LSI DAC test register (`$2C`, bank 0).
+    pub(crate) test_2c: u8,
 }
 
 impl Core {
@@ -371,6 +392,8 @@ impl Core {
             eg_counter: 0,
             channel_mute_mask: 0,
             drop_writes_while_busy: false,
+            test_21: 0,
+            test_2c: 0,
         }
     }
 
@@ -389,12 +412,47 @@ impl Core {
 
     #[inline]
     fn clock_native_sample(&mut self) -> [i32; 2] {
-        self.busy_clocks = self.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+        if self.busy_clocks != 0 {
+            self.busy_clocks = self.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+        }
         self.clock_native_sample_inner()
     }
 
     #[inline]
+    fn step_globals(&mut self) -> (bool, lfo::LfoOutput, Option<u16>) {
+        let timer_a_overflow = self.timers.clock();
+        let csm_key = timer_a_overflow && self.channel3_mode == MODE_CSM;
+        let lfo = self.lfo.output();
+        if self.test_21 & 0x02 != 0 {
+            self.lfo.clock_fast_test();
+        } else {
+            self.lfo.clock();
+        }
+        let eg_counter = (self.eg_divider == 0).then_some(self.eg_counter);
+        if eg_counter.is_some() {
+            self.eg_counter = next_eg_counter(self.eg_counter);
+            self.eg_divider = EG_DIVIDER - 1;
+        } else {
+            self.eg_divider -= 1;
+        }
+        (csm_key, lfo, eg_counter)
+    }
+
+    #[inline]
     fn clock_native_sample_inner(&mut self) -> [i32; 2] {
+        if self.variant.is_discrete_dac() {
+            self.clock_native_sample_specialized::<true>()
+        } else {
+            self.clock_native_sample_specialized::<false>()
+        }
+    }
+
+    #[inline]
+    fn clock_native_sample_specialized<const DISCRETE_DAC: bool>(&mut self) -> [i32; 2] {
+        if self.test_21 != 0 || self.test_2c != 0 {
+            return self.clock_native_sample_test_mode();
+        }
+
         let timer_a_overflow = self.timers.clock();
         let csm_key = timer_a_overflow && self.channel3_mode == MODE_CSM;
         let lfo = self.lfo.output();
@@ -411,7 +469,12 @@ impl Core {
         let mut right_sum = 0;
         let mut ch3_unsettled = false;
         let mute_mask = self.channel_mute_mask;
-        let variant = self.variant;
+        let variant = if DISCRETE_DAC {
+            ChipVariant::Ym2612Discrete
+        } else {
+            ChipVariant::Ym3438Cmos
+        };
+
         for index in 0..CHANNELS {
             let extra_key = csm_key && index == CHANNEL_3;
             let mut panned = if !extra_key && self.channels[index].is_settled() {
@@ -438,21 +501,48 @@ impl Core {
         [left_sum, right_sum]
     }
 
-    fn clock_native_channels_inner(&mut self) -> [[i32; 2]; CHANNELS] {
-        let timer_a_overflow = self.timers.clock();
-        let csm_key = timer_a_overflow && self.channel3_mode == MODE_CSM;
-        let lfo = self.lfo.output();
-        self.lfo.clock();
-        let eg_counter = (self.eg_divider == 0).then_some(self.eg_counter);
-        if eg_counter.is_some() {
-            self.eg_counter = next_eg_counter(self.eg_counter);
-            self.eg_divider = EG_DIVIDER - 1;
-        } else {
-            self.eg_divider -= 1;
+    #[cold]
+    #[inline(never)]
+    fn clock_native_sample_test_mode(&mut self) -> [i32; 2] {
+        let channels = self.clock_native_channels_inner();
+        let mut output = [0; 2];
+        for [left, right] in channels {
+            output[0] += left;
+            output[1] += right;
         }
+        output
+    }
+
+    fn clock_native_batch(&mut self, out: &mut [[i32; 2]]) {
+        if out.is_empty() {
+            return;
+        }
+        if self.busy_clocks != 0 {
+            let clocks = (out.len() as u64).saturating_mul(u64::from(MASTER_CLOCKS_PER_SAMPLE));
+            self.busy_clocks = self
+                .busy_clocks
+                .saturating_sub(clocks.min(u64::from(u32::MAX)) as u32);
+        }
+        if self.variant.is_discrete_dac() {
+            for frame in out {
+                *frame = self.clock_native_sample_specialized::<true>();
+            }
+        } else {
+            for frame in out {
+                *frame = self.clock_native_sample_specialized::<false>();
+            }
+        }
+    }
+
+    fn clock_native_channels_inner(&mut self) -> [[i32; 2]; CHANNELS] {
+        let (csm_key, lfo, eg_counter) = self.step_globals();
 
         let mut output = [[0; 2]; CHANNELS];
         let mut ch3_unsettled = false;
+        let test_21 = self.test_21;
+        let dac_all = self.dac_enabled && (self.test_2c & 0x20 != 0);
+        let dac_level = (i32::from(self.dac_sample) - i32::from(DAC_MIDPOINT)) << DAC_LEVEL_SHIFT;
+
         for (index, slot) in output.iter_mut().enumerate() {
             let extra_key = csm_key && index == CHANNEL_3;
             let mut panned = if !extra_key && self.channels[index].is_settled() {
@@ -464,9 +554,16 @@ impl Core {
                 let pitches = self.channel_pitches(index);
                 self.channels[index].clock(pitches, lfo, eg_counter, extra_key)
             };
-            if index == CHANNEL_6 && self.dac_enabled {
-                let offset = i32::from(self.dac_sample) - i32::from(DAC_MIDPOINT);
-                panned.level = offset << DAC_LEVEL_SHIFT;
+            if test_21 != 0 {
+                if test_21 & 0x08 != 0 {
+                    self.channels[index].freeze_phase_zero();
+                }
+                if test_21 & 0x20 != 0 {
+                    self.channels[index].clamp_eg_test();
+                }
+            }
+            if dac_all || (index == CHANNEL_6 && self.dac_enabled) {
+                panned.level = dac_level;
             }
             if self.channel_mute_mask & (1u8 << index) == 0 {
                 *slot = [
@@ -704,14 +801,15 @@ impl Opn2 {
 
     /// A read through the chip's four bus ports (`port` taken modulo 4).
     ///
-    /// Port 0 returns [`Opn2::read_status`] on both variants. On
-    /// [`ChipVariant::Ym2612Discrete`], address lines A1-A0 are ignored on
-    /// reads, so ports 1-3 return the same status byte. On
-    /// [`ChipVariant::Ym3438Cmos`], only port 0 returns status and ports
-    /// 1-3 return 0.
+    /// Port 0 returns [`Opn2::read_status`] on all variants. On
+    /// [`ChipVariant::Ym2612Discrete`] and [`ChipVariant::Ym3438Asic`],
+    /// address lines A1-A0 are ignored on reads, so ports 1-3 return the same
+    /// status byte. On standalone [`ChipVariant::Ym3438Cmos`], only port 0
+    /// returns status and ports 1-3 return 0.
     pub fn read_port(&self, port: u8) -> u8 {
         match (self.core.variant, port & 3) {
-            (ChipVariant::Ym2612Discrete, _) | (ChipVariant::Ym3438Cmos, 0) => self.read_status(),
+            (ChipVariant::Ym2612Discrete | ChipVariant::Ym3438Asic, _)
+            | (ChipVariant::Ym3438Cmos, 0) => self.read_status(),
             (ChipVariant::Ym3438Cmos, _) => 0,
         }
     }
@@ -721,6 +819,22 @@ impl Opn2 {
     /// [`MASTER_CLOCKS_PER_SAMPLE`].
     pub fn pending_master_clocks(&self) -> u32 {
         self.core.master_clock_remainder
+    }
+
+    /// Current internal operator TDM slot (`0..24`) within the active
+    /// 144-clock native sample (`pending_master_clocks() / 6`).
+    pub fn current_slot(&self) -> u8 {
+        (self.core.master_clock_remainder / MASTER_CLOCKS_PER_SLOT) as u8
+    }
+
+    /// Current value of LSI FM test register `$21` (bank 0).
+    pub fn test_register_21(&self) -> u8 {
+        self.core.test_21
+    }
+
+    /// Current value of LSI DAC test register `$2C` (bank 0).
+    pub fn test_register_2c(&self) -> u8 {
+        self.core.test_2c
     }
 
     /// Advances the chip by `clocks` master clock cycles, updating the busy
@@ -834,22 +948,14 @@ impl Opn2 {
     /// Runs one native sample (144 master clocks) and returns its
     /// `[left, right]` output, each the sum of the six channels' 9-bit DAC
     /// levels.
-    ///
-    /// Within a sample: the timers count, and a timer A overflow in CSM mode
-    /// keys channel 3 on for this sample alone. The LFO output is read and
-    /// then the LFO counts. Every third sample, starting with the third, is
-    /// an envelope update. Each channel then runs SSG-EG, performs at most
-    /// one envelope phase turn (attack at 0 to decay, or decay at SL to
-    /// sustain) or the envelope update when no turn or SSG-EG loop restart
-    /// ran, takes the key edges arriving from `$28`, updates SSG-EG inversion,
-    /// computes its operators into its output latch, and advances their phase
-    /// counters.
-    /// The output is each channel's latched level through the pan bits and
-    /// any delay the channel has after the pan stage, then the DAC ladder.
-    /// The DAC's level replaces channel 6's past that delay, so its pan bits
-    /// still take it.
     pub fn clock_native_sample(&mut self) -> [i32; 2] {
         self.core.clock_native_sample()
+    }
+
+    /// Fills `out` with native stereo samples (`144` master clocks per frame),
+    /// specializing the DAC loop once across the entire batch.
+    pub fn clock_native_samples(&mut self, out: &mut [[i32; 2]]) {
+        self.core.clock_native_batch(out);
     }
 
     /// One native sample scaled to 16 bits: [`Opn2::clock_native_sample`]
@@ -858,6 +964,32 @@ impl Opn2 {
         self.clock_native_sample().map(|side| {
             i16::try_from(side * I16_SCALE).expect("six ladder levels times 16 fit 16 bits")
         })
+    }
+
+    /// Fills `out` with native 16-bit PCM stereo frames (`native × 16`),
+    /// specializing the DAC loop once across the entire batch.
+    pub fn clock_samples_i16(&mut self, out: &mut [[i16; 2]]) {
+        if out.is_empty() {
+            return;
+        }
+        if self.core.busy_clocks != 0 {
+            let clocks = (out.len() as u64).saturating_mul(u64::from(MASTER_CLOCKS_PER_SAMPLE));
+            self.core.busy_clocks = self
+                .core
+                .busy_clocks
+                .saturating_sub(clocks.min(u64::from(u32::MAX)) as u32);
+        }
+        if self.core.variant.is_discrete_dac() {
+            for frame in out {
+                let [l, r] = self.core.clock_native_sample_specialized::<true>();
+                *frame = [(l * I16_SCALE) as i16, (r * I16_SCALE) as i16];
+            }
+        } else {
+            for frame in out {
+                let [l, r] = self.core.clock_native_sample_specialized::<false>();
+                *frame = [(l * I16_SCALE) as i16, (r * I16_SCALE) as i16];
+            }
+        }
     }
 
     /// Fills `out` with `[left, right]` frames at `sample_rate_hz`, resampled
@@ -876,8 +1008,21 @@ impl Opn2 {
     pub fn render_stereo_f32(&mut self, sample_rate_hz: u32, out: &mut [[f32; 2]]) {
         let master = self.core.master_clock_hz;
         let core = &mut self.core;
-        self.resampler
-            .render(master, sample_rate_hz, out, || core.clock_native_sample());
+        if core.variant.is_discrete_dac() {
+            self.resampler.render(master, sample_rate_hz, out, || {
+                if core.busy_clocks != 0 {
+                    core.busy_clocks = core.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+                }
+                core.clock_native_sample_specialized::<true>()
+            });
+        } else {
+            self.resampler.render(master, sample_rate_hz, out, || {
+                if core.busy_clocks != 0 {
+                    core.busy_clocks = core.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+                }
+                core.clock_native_sample_specialized::<false>()
+            });
+        }
         self.output_filter.prepare(sample_rate_hz);
         if !matches!(
             self.output_filter.kind,

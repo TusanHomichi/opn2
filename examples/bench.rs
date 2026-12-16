@@ -55,6 +55,24 @@ fn bench_native(seconds: u32) -> (f64, i64) {
     (f64::from(seconds) / elapsed, acc)
 }
 
+fn bench_native_batch(seconds: u32) -> (f64, i64) {
+    let mut chip = busy_patch(ChipVariant::Ym2612Discrete, ResampleMode::Linear);
+    let total = (chip.native_sample_rate_hz() * f64::from(seconds)) as usize;
+    let mut buf = vec![[0i32; 2]; 1024];
+    let start = Instant::now();
+    let mut done = 0;
+    let mut acc = 0i64;
+    while done < total {
+        let chunk = (total - done).min(buf.len());
+        chip.clock_native_samples(&mut buf[..chunk]);
+        let [l, r] = buf[chunk - 1];
+        acc = acc.wrapping_add(i64::from(l)).wrapping_add(i64::from(r));
+        done += chunk;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    (f64::from(seconds) / elapsed, acc)
+}
+
 fn bench_resampled(
     mode: ResampleMode,
     filter: OutputFilter,
@@ -100,6 +118,7 @@ fn bench_resampled(
 fn main() {
     let seconds = 5;
     let (native_x, native_acc) = bench_native(seconds);
+    let (batch_x, batch_acc) = bench_native_batch(seconds);
     let (linear_x, linear_acc) = bench_resampled(
         ResampleMode::Linear,
         OutputFilter::None,
@@ -121,10 +140,16 @@ fn main() {
         seconds,
         true,
     );
-    black_box((native_acc, linear_acc, sinc_acc, driver_acc));
+    black_box((native_acc, batch_acc, linear_acc, sinc_acc, driver_acc));
 
+    println!(
+        "opn2 efficiency: size_of::<Opn2>() = {} bytes, STATE_SIZE = {} bytes",
+        std::mem::size_of::<Opn2>(),
+        opn2::STATE_SIZE
+    );
     println!("opn2 throughput ({seconds}s busy 6-channel patch):");
     println!("  clock_native_sample:                      {native_x:6.1}x realtime");
+    println!("  clock_native_samples (batch):             {batch_x:6.1}x realtime");
     println!("  render_stereo_f32 Linear 48k:             {linear_x:6.1}x realtime");
     println!("  render_stereo_f32 Sinc 48k:               {sinc_x:6.1}x realtime");
     println!("  render_stereo_f32 Sinc+MD1 48k (60Hz wr): {driver_x:6.1}x realtime");

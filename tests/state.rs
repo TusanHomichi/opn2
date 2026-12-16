@@ -56,6 +56,8 @@ fn busy_chip(variant: ChipVariant, mode: ResampleMode) -> Opn2 {
     // Leave mid-boundary writes, pending key edges, DAC, busy and partial clocks.
     chip.write_register(0, 0x2B, 0x80);
     chip.write_register(0, 0x2A, 0xC3);
+    chip.write_register(0, 0x21, 0x02); // LSI test register $21
+    chip.write_register(0, 0x2C, 0x20); // LSI test register $2C
     chip.write_register(0, 0x50, 0xDF); // pending KS/AR
     chip.write_register(0, 0xA4, 0x25); // pending high pitch latch
     chip.write_register(0, 0xA0, 0x77); // paired pitch on boundary
@@ -67,7 +69,11 @@ fn busy_chip(variant: ChipVariant, mode: ResampleMode) -> Opn2 {
 
 #[test]
 fn save_and_load_state_is_bit_exact_for_native_and_resampled_streams() {
-    for variant in [ChipVariant::Ym2612Discrete, ChipVariant::Ym3438Cmos] {
+    for variant in [
+        ChipVariant::Ym2612Discrete,
+        ChipVariant::Ym3438Cmos,
+        ChipVariant::Ym3438Asic,
+    ] {
         for mode in [ResampleMode::Linear, ResampleMode::BandLimited] {
             let mut original = busy_chip(variant, mode);
             let snapshot = original.save_state();

@@ -111,12 +111,16 @@ impl Timers {
 
     /// Advances both timers by one native sample. Returns whether timer A
     /// overflowed.
+    #[inline]
     pub(crate) fn clock(&mut self) -> bool {
+        self.b_prescaler = (self.b_prescaler + 1) & TIMER_B_PRESCALE_MASK;
+        if !self.a.running && !self.b.running {
+            return false;
+        }
         let a_overflow = self.a.tick(TIMER_A_LIMIT);
         if a_overflow && self.a.flag_enabled {
             self.flags |= FLAG_A;
         }
-        self.b_prescaler = (self.b_prescaler + 1) & TIMER_B_PRESCALE_MASK;
         if self.b_prescaler == 0 && self.b.tick(TIMER_B_LIMIT) && self.b.flag_enabled {
             self.flags |= FLAG_B;
         }

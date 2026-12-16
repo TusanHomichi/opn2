@@ -296,45 +296,87 @@ impl Envelope {
         self.attenuation = (self.attenuation + step).min(MAX_ATTENUATION);
     }
 
-    /// Fast-path steady-state envelope step with no key edges and SSG-EG off.
+    /// Fast-path steady-state envelope step with precomputed effective rates,
+    /// precomputed sustain comparison (`sustain_band << 1`), and SSG-EG off.
+    /// Returns `true` if this operator still needs non-update-sample checks
+    /// (`Attack`, `Decay`, or attenuation in `0x3F0..0x3FF`).
     #[inline]
-    pub(crate) fn clock_settled_no_ssg(
+    pub(crate) fn clock_settled_no_ssg_cached(
         &mut self,
-        registers: &EnvelopeRegisters,
-        key_code: u8,
+        rates: [u8; 4],
+        sustain_cmp: u16,
         eg_counter: Option<u16>,
-    ) {
-        if self.phase != Phase::Attack {
-            if self.attenuation >= SILENCE_BAND {
-                self.attenuation = MAX_ATTENUATION;
-                if self.phase != Phase::Decay {
-                    return;
+    ) -> bool {
+        match self.phase {
+            Phase::Attack => {
+                if self.attenuation == 0 {
+                    self.phase = Phase::Decay;
+                    return true;
                 }
-            }
-            if self.phase == Phase::Decay
-                && self.attenuation >> SUSTAIN_COMPARE_SHIFT == registers.sustain_band() << 1
-            {
-                self.phase = Phase::Sustain;
-                return;
-            }
-            if let Some(counter) = eg_counter {
-                let rate = registers.rate(self.phase, key_code);
-                let step = eg_increment(rate, counter);
-                if step != 0 {
-                    self.attenuation = (self.attenuation + u16::from(step)).min(MAX_ATTENUATION);
+                if let Some(counter) = eg_counter {
+                    let rate = rates[0];
+                    if rate < INSTANT_ATTACK {
+                        let step = eg_increment(rate, counter);
+                        if step != 0 {
+                            self.attenuation = attack_step(self.attenuation, step);
+                        }
+                    }
                 }
+                true
             }
-        } else if self.attenuation == 0 {
-            self.phase = Phase::Decay;
-        } else if let Some(counter) = eg_counter {
-            let rate = registers.rate(Phase::Attack, key_code);
-            if rate < INSTANT_ATTACK {
-                let step = eg_increment(rate, counter);
-                if step != 0 {
-                    self.attenuation = attack_step(self.attenuation, step);
+            Phase::Decay => {
+                if self.attenuation >= SILENCE_BAND {
+                    self.attenuation = MAX_ATTENUATION;
                 }
+                if self.attenuation >> SUSTAIN_COMPARE_SHIFT == sustain_cmp {
+                    self.phase = Phase::Sustain;
+                    return self.attenuation >= SILENCE_BAND && self.attenuation < MAX_ATTENUATION;
+                }
+                if let Some(counter) = eg_counter {
+                    let step = eg_increment(rates[1], counter);
+                    if step != 0 {
+                        self.attenuation =
+                            (self.attenuation + u16::from(step)).min(MAX_ATTENUATION);
+                    }
+                }
+                true
+            }
+            Phase::Sustain => {
+                if self.attenuation >= SILENCE_BAND {
+                    self.attenuation = MAX_ATTENUATION;
+                    return false;
+                }
+                if let Some(counter) = eg_counter {
+                    let step = eg_increment(rates[2], counter);
+                    if step != 0 {
+                        self.attenuation =
+                            (self.attenuation + u16::from(step)).min(MAX_ATTENUATION);
+                    }
+                }
+                self.attenuation >= SILENCE_BAND && self.attenuation < MAX_ATTENUATION
+            }
+            Phase::Release => {
+                if self.attenuation >= SILENCE_BAND {
+                    self.attenuation = MAX_ATTENUATION;
+                    return false;
+                }
+                if let Some(counter) = eg_counter {
+                    let step = eg_increment(rates[3], counter);
+                    if step != 0 {
+                        self.attenuation =
+                            (self.attenuation + u16::from(step)).min(MAX_ATTENUATION);
+                    }
+                }
+                self.attenuation >= SILENCE_BAND && self.attenuation < MAX_ATTENUATION
             }
         }
+    }
+
+    /// Whether a non-SSG operator needs envelope checks on non-update samples.
+    #[inline]
+    pub(crate) fn needs_non_update_check(&self) -> bool {
+        matches!(self.phase, Phase::Attack | Phase::Decay)
+            || (self.attenuation >= SILENCE_BAND && self.attenuation < MAX_ATTENUATION)
     }
 
     /// The attenuation this envelope feeds the operator, before TL and AM.

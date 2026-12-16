@@ -169,7 +169,7 @@ fn a_muted_side_leaks_the_discrete_ladders_sign_rail() {
             let expected = match variant {
                 ChipVariant::Ym2612Discrete if level >= 0 => 4 + 20,
                 ChipVariant::Ym2612Discrete => -4 + 20,
-                ChipVariant::Ym3438Cmos => 0,
+                ChipVariant::Ym3438Cmos | ChipVariant::Ym3438Asic => 0,
             };
             assert_eq!(right, expected, "{variant:?} at level {level}");
             rails[usize::from(level >= 0)] += 1;
@@ -587,4 +587,149 @@ fn state_inspection_reflects_registers_and_live_synthesis() {
     assert_ne!(s4.envelope_phase, EnvelopePhase::Release);
     assert!(s4.attenuation < 0x3FF);
     assert_ne!(s4.phase_counter, 0);
+}
+
+#[test]
+fn ym3438_asic_combines_linear_dac_with_four_port_status_mirroring() {
+    let mut asic = Opn2::new(ChipVariant::Ym3438Asic);
+    // Linear DAC: zero idle baseline (no discrete +24 offset).
+    assert_eq!(asic.clock_native_sample(), [0, 0]);
+
+    // Status mirrors across all four ports (unlike standalone Ym3438Cmos).
+    asic.write_register(0, 0x24, 0xFF);
+    asic.write_register(0, 0x25, 0x03);
+    asic.write_register(0, 0x27, 0x05);
+    asic.clock_native_sample();
+    assert_eq!(asic.read_status(), 0x81);
+    for port in 0..8u8 {
+        assert_eq!(
+            asic.read_port(port),
+            0x81,
+            "MD2 ASIC mirrors status on port {port}"
+        );
+    }
+
+    // Matches Ym3438Cmos audio bit-for-bit.
+    let mut cmos = Opn2::new(ChipVariant::Ym3438Cmos);
+    let mut asic_audio = Opn2::new(ChipVariant::Ym3438Asic);
+    assert_eq!(play_patch(&mut asic_audio), play_patch(&mut cmos));
+}
+
+#[test]
+fn sub_sample_24_slot_write_skew_delays_slots_that_already_passed() {
+    // Channel 3 (index 2) S2 sits at slot 14 (first slot of Input::Scale).
+    // At boundary (slot 0), a TL write reaches S2 at once (sample 1 after latch).
+    // At master clock 6 (slot 1), slot 14 < 14 + 1 = 15, so S2 misses the write
+    // by one extra sample!
+    let setup = || {
+        let mut c = Opn2::new(ChipVariant::Ym3438Cmos);
+        common::set_algorithm(&mut c, 2, 7, 0);
+        set_operator(&mut c, 2, 1, Operator::SINE); // S2 on channel 3 (slot 14)
+        set_pitch(&mut c, 2, 4, 640);
+        key(&mut c, 2, 0x2); // key S2 only
+        render(&mut c, 12);
+        c
+    };
+
+    let mut at_boundary = setup();
+    assert_eq!(at_boundary.current_slot(), 0);
+    // Mute S2 (TL = 0x7F) on channel 3 (+8 for S2, +2 for ch3 => 0x4A).
+    at_boundary.write_register(0, 0x4A, 0x7F);
+    let boundary_out = render(&mut at_boundary, 4);
+
+    let mut mid_sample = setup();
+    mid_sample.advance_master_clocks(opn2::MASTER_CLOCKS_PER_SLOT, |_| {});
+    assert_eq!(mid_sample.current_slot(), 1);
+    mid_sample.write_register(0, 0x4A, 0x7F);
+    let mut skewed_out = Vec::new();
+    // Finish the remaining 138 clocks of sample 0, then 3 more full samples.
+    mid_sample.advance_master_clocks(
+        opn2::MASTER_CLOCKS_PER_SAMPLE - opn2::MASTER_CLOCKS_PER_SLOT,
+        |s| skewed_out.push(s),
+    );
+    skewed_out.extend(render(&mut mid_sample, 3));
+
+    // At boundary, S2 takes TL=0x7F immediately so sample 1 (after 1-sample FM latch) is silent.
+    // At slot 1, S2 (slot 14 < 15) takes TL=0x7F one sample later, so sample 1 still sounds
+    // and silence lands on sample 2.
+    assert_ne!(boundary_out[0], [0, 0]);
+    assert_eq!(boundary_out[1], [0, 0], "boundary mute heard on sample 1");
+    assert_ne!(
+        skewed_out[1],
+        [0, 0],
+        "mid-sample skew delays slot 14 mute to sample 2"
+    );
+    assert_eq!(skewed_out[2], [0, 0], "skewed mute heard on sample 2");
+}
+
+#[test]
+fn lsi_test_registers_21_and_2c_follow_documented_hardware_modes() {
+    // $21 bit 1: fast LFO clock (advances counter every sample instead of waiting LFO_PERIODS).
+    let mut fast_lfo = Opn2::new(ChipVariant::Ym3438Cmos);
+    fast_lfo.write_register(0, 0x22, 0x08); // LFO enabled, slowest freq 0 (period 109)
+    fast_lfo.write_register(0, 0x21, 0x02); // fast LFO test bit
+    assert_eq!(fast_lfo.test_register_21(), 0x02);
+    for expected in 1..=10u8 {
+        fast_lfo.clock_native_sample();
+        assert_eq!(fast_lfo.lfo_state().counter, expected);
+    }
+
+    // $21 bit 3: phase generator freeze/reset at phase 0.
+    let mut pg_freeze = sine(4, 640, 1);
+    render(&mut pg_freeze, 20);
+    assert_ne!(pg_freeze.channel_state(0).operators[3].phase_counter, 0);
+    pg_freeze.write_register(0, 0x21, 0x08);
+    render(&mut pg_freeze, 10);
+    assert_eq!(pg_freeze.channel_state(0).operators[3].phase_counter, 0);
+    pg_freeze.write_register(0, 0x21, 0x00);
+    render(&mut pg_freeze, 10);
+    assert_ne!(pg_freeze.channel_state(0).operators[3].phase_counter, 0);
+
+    // $2C bit 5: DAC test override routes DAC sample across all 6 channels.
+    let mut dac_test = Opn2::new(ChipVariant::Ym3438Cmos);
+    dac_test.write_register(0, 0x2B, 0x80);
+    dac_test.write_register(0, 0x2A, 0x90); // offset = +16 => level = +32
+    assert_eq!(dac_test.clock_native_sample(), [32, 32]);
+    dac_test.write_register(0, 0x2C, 0x20);
+    assert_eq!(dac_test.test_register_2c(), 0x20);
+    assert_eq!(dac_test.clock_native_sample(), [32 * 6, 32 * 6]);
+
+    // Reset clears both test registers.
+    dac_test.write_register(0, 0x21, 0x2A);
+    dac_test.reset();
+    assert_eq!(dac_test.test_register_21(), 0);
+    assert_eq!(dac_test.test_register_2c(), 0);
+}
+
+#[test]
+fn batch_native_apis_match_single_sample_bit_for_bit() {
+    for variant in [
+        ChipVariant::Ym2612Discrete,
+        ChipVariant::Ym3438Cmos,
+        ChipVariant::Ym3438Asic,
+    ] {
+        let mut single = Opn2::new(variant);
+        play_patch(&mut single);
+        single.write_register(0, 0x2A, 0x95); // assert busy flag
+
+        let mut batch_i32 = single.clone();
+        let mut batch_i16 = single.clone();
+
+        let expected_i32: Vec<[i32; 2]> = (0..512).map(|_| single.clock_native_sample()).collect();
+        let mut got_i32 = vec![[0i32; 2]; 512];
+        batch_i32.clock_native_samples(&mut got_i32);
+        assert_eq!(got_i32, expected_i32, "{variant:?} batch i32");
+        assert_eq!(
+            batch_i32.busy_master_clocks_remaining(),
+            single.busy_master_clocks_remaining()
+        );
+
+        let mut got_i16 = vec![[0i16; 2]; 512];
+        batch_i16.clock_samples_i16(&mut got_i16);
+        let expected_i16: Vec<[i16; 2]> = expected_i32
+            .iter()
+            .map(|&[l, r]| [(l * 16) as i16, (r * 16) as i16])
+            .collect();
+        assert_eq!(got_i16, expected_i16, "{variant:?} batch i16");
+    }
 }

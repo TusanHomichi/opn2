@@ -30,7 +30,7 @@ cargo run --release --example bench
 Open `tone.wav` in a player. You should hear a one-second stereo example
 with a sustained note and a short release. Both `tone` and `vgm` create a new
 file and refuse to overwrite an existing one. `vgm` also accepts `--ym2612` /
-`--ym3438`, `--linear` / `--band-limited`, `--filter none|md1|md1-va3|md2|dc-block|lp:<hz>`,
+`--ym3438` / `--ym3438-asic`, `--linear` / `--band-limited`, `--filter none|md1|md1-va3|md2|dc-block|lp:<hz>`,
 `--rate <hz>`, `--loops <n>`, `--fade <secs>` and `--mute <mask>`. Change the
 first operator's attenuation in `tone.rs` to hear how the modulator changes
 the timbre.
@@ -68,8 +68,8 @@ resampler at the same phase. For real-time use, build with optimizations.
 | --- | --- |
 | Register writes by bank (0 or 1) | `write_register(bank, register, value)` |
 | Physical bus port reads and writes | `write_port(port, value)` and `read_port(port)` |
-| Master-clock stepping with busy flag | `advance_master_clocks(clocks, on_sample)` and `read_status()` |
-| Native stereo, 16-bit PCM, or per-channel output | `clock_native_sample()`, `clock_sample_i16()`, or `clock_native_channels()` |
+| Master-clock stepping with 24-slot skew & busy flag | `advance_master_clocks(clocks, on_sample)`, `current_slot()`, and `read_status()` |
+| Native stereo, batch, 16-bit PCM, or per-channel | `clock_native_sample()`, `clock_native_samples(&mut buf)`, `clock_samples_i16(&mut buf)`, `clock_native_channels()` |
 | Resampled stereo frames (`f32` or `i16`) | `render_stereo_f32(rate_hz, &mut frames)` or `render_stereo_i16(...)` |
 | Additive mixing into an existing stereo buffer | `mix_stereo_f32(rate_hz, gain, &mut frames)` or `mix_stereo_i16(...)` |
 | Anti-aliased resampling, DC block & analog LPF | `with_resample_mode(ResampleMode::BandLimited)` and `with_output_filter(...)` |
@@ -89,11 +89,14 @@ resampler buffers native samples ahead of its output (2 in linear mode, 17
 in band-limited mode), so mixing direct and resampled calls on the same
 instance skips samples.
 
-The discrete DAC has a nonzero output at rest. Choose
-`ChipVariant::Ym3438Cmos` for a linear DAC with a zero baseline. Optional
-Mega Drive Model 1 and Model 2 analog low-pass filters (`OutputFilter`) and
-strict write-dropping while busy (`with_drop_writes_while_busy`) are off by
-default. The model omits within-sample bus skew and LSI test registers.
+The discrete DAC (`ChipVariant::Ym2612Discrete`) has a nonzero output at rest.
+Choose `ChipVariant::Ym3438Cmos` (standalone CMOS, status on port 0) or
+`ChipVariant::Ym3438Asic` (Mega Drive 2 integrated ASIC, linear DAC with
+4-port status mirroring) for a linear DAC with a zero baseline. Optional Mega
+Drive analog low-pass filters and DC blocking (`OutputFilter`), strict
+write-dropping while busy (`with_drop_writes_while_busy`), 24-slot mid-sample
+write skew via `advance_master_clocks`, and LSI test registers (`$21` and
+`$2C`) are supported.
 
 This is an independent implementation derived from public documentation,
 published hardware research and black-box comparisons with Nuked OPN2.

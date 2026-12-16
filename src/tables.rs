@@ -55,8 +55,31 @@ pub(crate) const EXP_ROM: [u16; 256] = [
     1013, 1018,
 ];
 
-/// The largest attenuation the envelope generator can hold (10 bits).
-pub(crate) const MAX_ATTENUATION: u16 = 0x3FF;
+/// Half-wave log-sine table (512 entries: quarter wave followed by its mirror),
+/// eliminating the quarter-wave mirror branch in the operator sine unit.
+pub(crate) const LOG_SIN_HALF: [u16; 512] = {
+    let mut table = [0u16; 512];
+    let mut i = 0;
+    while i < 256 {
+        let v = LOG_SIN_ROM[i];
+        table[i] = v;
+        table[511 - i] = v;
+        i += 1;
+    }
+    table
+};
+
+/// Pre-inverted, pre-shifted exp ROM: `(EXP_ROM[i ^ 0xFF] | 0x400) << 2`,
+/// ready for direct right-shift by whole octaves (`level >> 8`).
+pub(crate) const EXP_SHIFTED: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (EXP_ROM[i ^ 0xFF] | 0x400) << 2;
+        i += 1;
+    }
+    table
+};
 
 /// The manual's Table 2-6 (detune), in millihertz at its 8 MHz reference
 /// clock, indexed `[detune magnitude - 1][key code]`. Each value is a whole
@@ -164,23 +187,65 @@ pub(crate) const fn next_eg_counter(counter: u16) -> u16 {
     }
 }
 
+/// The largest attenuation the envelope generator can hold (10 bits).
+pub(crate) const MAX_ATTENUATION: u16 = 0x3FF;
+
+/// Precomputed envelope-rate entry for O(1) [`eg_increment`] lookup.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EgRateEntry {
+    pub(crate) mask: u16,
+    pub(crate) shift: u8,
+    pub(crate) steps: [u8; 8],
+}
+
+/// 64-entry precomputed envelope increment table indexed by 6-bit rate `0..=63`.
+pub(crate) const EG_RATE_TABLE: [EgRateEntry; 64] = {
+    let mut table = [EgRateEntry {
+        mask: 0,
+        shift: 0,
+        steps: [0; 8],
+    }; 64];
+    let mut rate = 0usize;
+    while rate < 64 {
+        if rate < 2 {
+            table[rate] = EgRateEntry {
+                mask: 0,
+                shift: 0,
+                steps: [0; 8],
+            };
+        } else {
+            let q = (rate >> 2) as u8;
+            let shift = 11u8.saturating_sub(q);
+            let mask = (1u16 << shift) - 1;
+            let pattern = rate & 3;
+            let mut steps = [0u8; 8];
+            let mut s = 0;
+            while s < 8 {
+                steps[s] = if rate <= 47 {
+                    EG_PATTERNS_SLOW[pattern][s]
+                } else if rate <= 59 {
+                    EG_PATTERNS_FAST[pattern][s] << (q - 12)
+                } else {
+                    8
+                };
+                s += 1;
+            }
+            table[rate] = EgRateEntry { mask, shift, steps };
+        }
+        rate += 1;
+    }
+    table
+};
+
 /// The attenuation step an envelope of the given 6-bit `rate` takes on the
 /// envelope update numbered `counter`, or 0 when this update skips it.
+#[inline]
 pub(crate) fn eg_increment(rate: u8, counter: u16) -> u8 {
-    if rate < 2 {
+    let entry = &EG_RATE_TABLE[usize::from(rate & 63)];
+    if counter & entry.mask != 0 {
         return 0;
     }
-    let shift = 11u8.saturating_sub(rate >> 2);
-    if counter & ((1u16 << shift) - 1) != 0 {
-        return 0;
-    }
-    let step = usize::from((counter >> shift) & 7);
-    let pattern = usize::from(rate & 3);
-    match rate {
-        0..=47 => EG_PATTERNS_SLOW[pattern][step],
-        48..=59 => EG_PATTERNS_FAST[pattern][step] << ((rate >> 2) - 12),
-        _ => 8,
-    }
+    entry.steps[usize::from((counter >> entry.shift) & 7)]
 }
 
 /// LFO step periods, in native samples minus one, by `$22` frequency index.

@@ -51,6 +51,7 @@ impl Lfo {
     }
 
     /// Advances the LFO by one native sample.
+    #[inline]
     pub(crate) fn clock(&mut self) {
         if !self.enabled {
             return;
@@ -63,7 +64,18 @@ impl Lfo {
         }
     }
 
+    /// Advances the LFO directly by one counter step (`$21` bit 1 test mode).
+    #[inline]
+    pub(crate) fn clock_fast_test(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.divider = 0;
+        self.counter = (self.counter + 1) & 0x7F;
+    }
+
     /// The outputs for the current counter value.
+    #[inline]
     pub(crate) fn output(&self) -> LfoOutput {
         let am = if self.counter < 64 {
             63 - self.counter

@@ -146,25 +146,35 @@ impl SpecialPitches {
 }
 
 impl Opn2 {
-    /// Applies one register write to bank 0 or 1.
+    /// Applies one register write to bank 0 or 1, capturing the current
+    /// mid-sample TDM slot (`0..24`) for sub-sample write skew.
     pub(crate) fn apply_register(&mut self, bank: u8, register: u8, value: u8) {
+        let landing_slot = self.current_slot();
         match register {
-            0x20..=0x2F if bank == 0 => self.apply_global(register, value),
+            0x20..=0x2F if bank == 0 => self.apply_global(register, value, landing_slot),
             0x30..=0x9F => {
                 let Some(channel) = channel_index(bank, register) else {
                     return;
                 };
                 let operator = REGISTER_OPERATOR[usize::from((register >> 2) & 3)];
                 self.core.channels[channel].operators[operator].write(register >> 4, value);
-                self.core.channels[channel].mark_unsettled();
+                self.core.channels[channel].mark_unsettled_at_slot(landing_slot);
             }
-            0xA0..=0xB7 => self.apply_channel(bank, register, value),
+            0xA0..=0xB7 => self.apply_channel(bank, register, value, landing_slot),
             _ => {}
         }
     }
 
-    fn apply_global(&mut self, register: u8, value: u8) {
+    fn apply_global(&mut self, register: u8, value: u8, landing_slot: u8) {
         match register {
+            0x21 => {
+                self.core.test_21 = value;
+                if value & 0x08 != 0 {
+                    for ch in &mut self.core.channels {
+                        ch.freeze_phase_zero();
+                    }
+                }
+            }
             0x22 => self.core.lfo.write(value),
             0x24 => self.core.timers.write_a_high(value),
             0x25 => self.core.timers.write_a_low(value),
@@ -173,7 +183,7 @@ impl Opn2 {
                 let mode = value >> 6;
                 if self.core.channel3_mode != mode {
                     self.core.channel3_mode = mode;
-                    self.core.channels[CHANNEL_3].mark_unsettled();
+                    self.core.channels[CHANNEL_3].mark_unsettled_at_slot(landing_slot);
                 }
                 self.core.timers.write_control(value);
             }
@@ -185,14 +195,18 @@ impl Opn2 {
                 };
                 let pitches = self.core.channel_pitches(channel);
                 self.core.channels[channel].write_keys(value, pitches);
+                if landing_slot > 0 {
+                    self.core.channels[channel].mark_unsettled_at_slot(landing_slot);
+                }
             }
             0x2A => self.core.dac_sample = value,
             0x2B => self.core.dac_enabled = value & 0x80 != 0,
+            0x2C => self.core.test_2c = value,
             _ => {}
         }
     }
 
-    fn apply_channel(&mut self, bank: u8, register: u8, value: u8) {
+    fn apply_channel(&mut self, bank: u8, register: u8, value: u8, landing_slot: u8) {
         let special = usize::from(register & 3);
         match register & 0xFC {
             0xA8 | 0xAC if bank == 0 && special < 3 => {
@@ -202,7 +216,7 @@ impl Opn2 {
                 } else {
                     registers.write_high(value);
                 }
-                self.core.channels[CHANNEL_3].mark_unsettled();
+                self.core.channels[CHANNEL_3].mark_unsettled_at_slot(landing_slot);
                 return;
             }
             0xA8 | 0xAC => return,
@@ -215,14 +229,24 @@ impl Opn2 {
         match register & 0xFC {
             0xA0 => {
                 channel.pitch.write_low(value);
-                channel.mark_unsettled();
+                channel.mark_unsettled_at_slot(landing_slot);
             }
             0xA4 => {
                 channel.pitch.write_high(value);
-                channel.mark_unsettled();
+                channel.mark_unsettled_at_slot(landing_slot);
             }
-            0xB0 => channel.write_algorithm(value),
-            0xB4 => channel.write_output(value),
+            0xB0 => {
+                channel.write_algorithm(value);
+                if landing_slot > 0 {
+                    channel.mark_unsettled_at_slot(landing_slot);
+                }
+            }
+            0xB4 => {
+                channel.write_output(value);
+                if landing_slot > 0 {
+                    channel.mark_unsettled_at_slot(landing_slot);
+                }
+            }
             _ => {}
         }
     }

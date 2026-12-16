@@ -12,7 +12,9 @@ use crate::envelope::{Envelope, EnvelopeRegisters, Phase};
 use crate::filter::{FilterState, OutputFilter};
 use crate::key::{AttackWrite, Edges, KeyLine, KeyState, Written};
 use crate::lfo::Lfo;
-use crate::operator::{ControlRegisters, Operator, OperatorRegisters, RateLine, ScaleRegisters};
+use crate::operator::{
+    ControlRegisters, OpCache, Operator, OperatorRegisters, RateLine, ScaleRegisters,
+};
 use crate::phase::Pitch;
 use crate::registers::{PitchRegisters, SpecialPitches};
 use crate::resample::{ResampleMode, Resampler};
@@ -23,10 +25,10 @@ use crate::timing::{CHANNEL_TIMING, Delay, MAX_FM_LATCH, MAX_KEY_DELAY, MAX_OUTP
 use crate::{Address, ChipVariant, Core, MASTER_CLOCKS_PER_SAMPLE, Opn2};
 
 const MAGIC: [u8; 4] = *b"OPN2";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 /// Exact byte length of a serialized [`Opn2`] snapshot.
-pub const STATE_SIZE: usize = 2320;
+pub const STATE_SIZE: usize = 2322;
 
 /// Error returned when saving to a wrong-sized slice or loading a corrupt
 /// snapshot.
@@ -439,7 +441,7 @@ fn write_channel(w: &mut Writer<'_>, ch: &Channel) {
     w.u8(ch.pms);
     w.u8(ch.previous_pms);
     w.bool(ch.previous_extra_key);
-    w.u8(0);
+    w.u8(ch.boundary_slot);
     for &sample in &ch.feedback_history {
         w.i32(sample);
     }
@@ -486,7 +488,12 @@ fn read_channel(r: &mut Reader<'_>, index: usize) -> Result<Channel, StateError>
     let pms = r.u8();
     let previous_pms = r.u8();
     let previous_extra_key = r.bool("previous_extra_key")?;
-    let _pad = r.u8();
+    let boundary_slot = r.u8();
+    if boundary_slot >= crate::SLOTS_PER_SAMPLE {
+        return Err(StateError::InvalidData(
+            "channel boundary slot out of range",
+        ));
+    }
     if algorithm > 7
         || previous_algorithm > 7
         || feedback > 7
@@ -569,6 +576,10 @@ fn read_channel(r: &mut Reader<'_>, index: usize) -> Result<Channel, StateError>
         settle_remaining: SETTLE_SAMPLES,
         cached_pm_step: u8::MAX,
         cached_inc: [0; OPERATORS],
+        op_cache: [OpCache::default(); OPERATORS],
+        ssg_mask: 0,
+        env_watch_mask: 0x0F,
+        boundary_slot,
     })
 }
 
@@ -609,6 +620,7 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
     let variant_tag = match core.variant {
         ChipVariant::Ym2612Discrete => 0,
         ChipVariant::Ym3438Cmos => 1,
+        ChipVariant::Ym3438Asic => 2,
     };
     w.u8(variant_tag);
     w.u8(0);
@@ -625,6 +637,8 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
     w.u16(core.eg_counter);
     w.u8(core.channel_mute_mask);
     w.bool(core.drop_writes_while_busy);
+    w.u8(core.test_21);
+    w.u8(core.test_2c);
 
     w.bool(core.lfo.enabled);
     w.u8(core.lfo.frequency);
@@ -695,6 +709,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
     let variant = match r.u8() {
         0 => ChipVariant::Ym2612Discrete,
         1 => ChipVariant::Ym3438Cmos,
+        2 => ChipVariant::Ym3438Asic,
         _ => return Err(StateError::InvalidData("chip variant")),
     };
     let _flags = r.u8();
@@ -732,6 +747,8 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
         return Err(StateError::InvalidData("channel_mute_mask"));
     }
     let drop_writes_while_busy = r.bool("drop_writes_while_busy")?;
+    let test_21 = r.u8();
+    let test_2c = r.u8();
 
     let lfo = Lfo {
         enabled: r.bool("lfo.enabled")?,
@@ -830,6 +847,8 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
             eg_counter,
             channel_mute_mask,
             drop_writes_while_busy,
+            test_21,
+            test_2c,
         },
         resampler,
         output_filter,

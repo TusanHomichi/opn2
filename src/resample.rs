@@ -48,10 +48,11 @@ pub(crate) struct Resampler {
     pub(crate) rate_hz: u32,
     /// Ring-buffer cursor (0..SINC_TAPS) pointing at the oldest sample in
     /// `BandLimited` mode; always 0 in `Linear` mode.
-    head: usize,
+    head: u8,
     /// Native sample window (ring-indexed in `BandLimited`, `[prev, next]` in
-    /// `Linear`) kept exact for state snapshots and linear interpolation.
-    history: [[i32; 2]; SINC_TAPS],
+    /// `Linear`) kept exact in `i16` (`±1554` fits easily) for state snapshots
+    /// and linear interpolation.
+    history: [[i16; 2]; SINC_TAPS],
     /// Doubled SoA `f32` ring buffers for branch-free, vectorizable 32-tap
     /// sinc convolution without `memmove`.
     ring_l: [f32; SINC_TAPS * 2],
@@ -90,9 +91,14 @@ impl Resampler {
     ) -> Self {
         let mut ring_l = [0.0_f32; SINC_TAPS * 2];
         let mut ring_r = [0.0_f32; SINC_TAPS * 2];
+        let mut compact = [[0i16; 2]; SINC_TAPS];
         for (i, &[l, r]) in history.iter().enumerate() {
-            let lf = l as f32;
-            let rf = r as f32;
+            compact[i] = [
+                l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            ];
+            let lf = compact[i][0] as f32;
+            let rf = compact[i][1] as f32;
             ring_l[i] = lf;
             ring_l[i + SINC_TAPS] = lf;
             ring_r[i] = rf;
@@ -102,7 +108,7 @@ impl Resampler {
             mode,
             rate_hz,
             head: 0,
-            history,
+            history: compact,
             ring_l,
             ring_r,
             fraction,
@@ -113,9 +119,13 @@ impl Resampler {
     /// state snapshots.
     pub(crate) fn ordered_history(&self) -> [[i32; 2]; SINC_TAPS] {
         match self.mode {
-            ResampleMode::Linear => self.history,
+            ResampleMode::Linear => self.history.map(|[l, r]| [i32::from(l), i32::from(r)]),
             ResampleMode::BandLimited => {
-                core::array::from_fn(|i| self.history[(self.head + i) & SINC_MASK])
+                let head = usize::from(self.head);
+                core::array::from_fn(|i| {
+                    let [l, r] = self.history[(head + i) & SINC_MASK];
+                    [i32::from(l), i32::from(r)]
+                })
             }
         }
     }
@@ -265,8 +275,10 @@ impl Resampler {
             self.ring_r = [0.0; SINC_TAPS * 2];
             match self.mode {
                 ResampleMode::Linear => {
-                    self.history[0] = native();
-                    self.history[1] = native();
+                    let s0 = native();
+                    let s1 = native();
+                    self.history[0] = [s0[0] as i16, s0[1] as i16];
+                    self.history[1] = [s1[0] as i16, s1[1] as i16];
                 }
                 ResampleMode::BandLimited => {
                     // Fill the upper half of the FIR window with the first
@@ -293,7 +305,7 @@ impl Resampler {
 
     #[inline]
     fn set_tap(&mut self, index: usize, sample: [i32; 2]) {
-        self.history[index] = sample;
+        self.history[index] = [sample[0] as i16, sample[1] as i16];
         let l = sample[0] as f32;
         let r = sample[1] as f32;
         self.ring_l[index] = l;
@@ -312,8 +324,9 @@ impl Resampler {
         self.fraction += u64::from(master_clock_hz);
         while self.fraction >= denominator {
             self.fraction -= denominator;
+            let s = native();
             self.history[0] = self.history[1];
-            self.history[1] = native();
+            self.history[1] = [s[0] as i16, s[1] as i16];
         }
     }
 
@@ -328,9 +341,9 @@ impl Resampler {
         while self.fraction >= denominator {
             self.fraction -= denominator;
             let sample = native();
-            let pos = self.head;
+            let pos = usize::from(self.head);
             self.set_tap(pos, sample);
-            self.head = (pos + 1) & SINC_MASK;
+            self.head = ((pos + 1) & SINC_MASK) as u8;
         }
     }
 
@@ -354,7 +367,7 @@ impl Resampler {
         let row0 = &SINC_TABLE[index];
         let row1 = &SINC_TABLE[index + 1];
 
-        let start = self.head;
+        let start = usize::from(self.head);
         let ring_l = &self.ring_l[start..start + SINC_TAPS];
         let ring_r = &self.ring_r[start..start + SINC_TAPS];
 

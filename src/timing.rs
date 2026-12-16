@@ -124,7 +124,7 @@ pub(crate) enum Input {
 impl Input {
     /// The first slot that takes up a write within the sample it lands
     /// before.
-    const fn first_slot(self) -> usize {
+    pub(crate) const fn first_slot_index(self) -> usize {
         match self {
             Input::Control => 6,
             Input::Pitch => 8,
@@ -136,7 +136,7 @@ impl Input {
     /// Whether the operator in `slot` takes this input up within the sample
     /// it lands before, rather than a sample later.
     pub(crate) const fn reaches_at_once(self, slot: usize) -> bool {
-        slot >= self.first_slot()
+        slot >= self.first_slot_index()
     }
 
     /// Samples from the boundary a write lands on to the first sample the
@@ -206,7 +206,7 @@ pub(crate) const CHANNEL_TIMING: [ChannelTiming; 6] = [
 /// `samples` samples later. A delay of 0 passes values straight through.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Delay<T, const N: usize> {
-    samples: usize,
+    samples: u8,
     /// The values on their way, newest first.
     held: [T; N],
 }
@@ -229,7 +229,7 @@ impl<T: Copy + Default, const N: usize> Delay<T, N> {
     pub(crate) fn filled(samples: usize, value: T) -> Self {
         assert!(samples <= N, "a delay of {samples} exceeds its {N} slots");
         Delay {
-            samples,
+            samples: samples as u8,
             held: [value; N],
         }
     }
@@ -242,7 +242,10 @@ impl<T: Copy + Default, const N: usize> Delay<T, N> {
     /// Reconstructs a delay of `samples` with explicit slot contents.
     pub(crate) fn from_held(samples: usize, held: [T; N]) -> Self {
         assert!(samples <= N, "a delay of {samples} exceeds its {N} slots");
-        Delay { samples, held }
+        Delay {
+            samples: samples as u8,
+            held,
+        }
     }
 
     /// Takes this sample's value and returns the one from `samples` samples
@@ -259,7 +262,7 @@ impl<T: Copy + Default, const N: usize> Delay<T, N> {
                 out
             }
             n => {
-                let oldest = n - 1;
+                let oldest = usize::from(n - 1);
                 let out = self.held[oldest];
                 self.held.copy_within(..oldest, 1);
                 self.held[0] = value;

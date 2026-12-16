@@ -22,17 +22,14 @@ use crate::envelope::{Envelope, EnvelopeRegisters, KeyEdges, total_attenuation};
 use crate::key::{AttackWrite, KeyInput, KeyState};
 use crate::phase::{self, Pitch};
 use crate::ssg;
-use crate::tables::{EXP_ROM, LOG_SIN_ROM};
+use crate::tables::{EXP_SHIFTED, LOG_SIN_HALF};
 use crate::timing::Input;
 
-const PHASE_BITS_MASK: u32 = 0x3FF;
 const SIGN_BIT: u32 = 0x200;
-const MIRROR_BIT: u32 = 0x100;
-const IMPLIED_MANTISSA_BIT: u32 = 0x400;
 
 /// Attenuation threshold at or above which `sine_unit` always outputs 0:
 /// `0x340 << 2 = 0xD00` (`level >> 8 >= 13`, and `(mantissa << 2) < 2^13`).
-const SILENT_ATTENUATION: u16 = 0x340;
+pub(crate) const SILENT_ATTENUATION: u16 = 0x340;
 
 /// The sine unit: a 10-bit phase and a 10-bit attenuation to a signed
 /// sample in -8168..=8168.
@@ -41,14 +38,8 @@ pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
     if attenuation >= SILENT_ATTENUATION {
         return 0;
     }
-    let phase = phase & PHASE_BITS_MASK;
-    let mut index = phase & 0xFF;
-    if phase & MIRROR_BIT != 0 {
-        index ^= 0xFF;
-    }
-    let level = u32::from(LOG_SIN_ROM[index as usize]) + (u32::from(attenuation) << 2);
-    let mantissa = u32::from(EXP_ROM[((level & 0xFF) ^ 0xFF) as usize]) | IMPLIED_MANTISSA_BIT;
-    let magnitude = ((mantissa << 2) >> (level >> 8)) as i32;
+    let level = u32::from(LOG_SIN_HALF[(phase & 0x1FF) as usize]) + (u32::from(attenuation) << 2);
+    let magnitude = (u32::from(EXP_SHIFTED[(level & 0xFF) as usize]) >> (level >> 8)) as i32;
     if phase & SIGN_BIT == 0 {
         magnitude
     } else {
@@ -150,6 +141,15 @@ impl RateLine {
         envelope.sustain_level = self.sustain_level;
         envelope.release_rate = self.release_rate;
     }
+}
+
+/// Precomputed steady-state operator constants rebuilt when a channel settles.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OpCache {
+    pub(crate) tl_shifted: u16,
+    pub(crate) am_mask: u16,
+    pub(crate) sustain_cmp: u16,
+    pub(crate) rates: [u8; 4],
 }
 
 /// One operator's registers and running state.
@@ -307,44 +307,66 @@ impl Operator {
         }
     }
 
-    /// Fast-path steady-state envelope clock when no key edges or CSM key are
-    /// arriving and `self.key` is `On` or `Off` (never `PendingRelease`).
+    /// Precomputed per-operator steady-state parameters rebuilt whenever a
+    /// channel finishes settling.
     #[inline]
-    pub(crate) fn clock_envelope_settled(&mut self, key_code: u8, eg_counter: Option<u16>) {
-        let registers = &self.registers.control.envelope;
-        if registers.ssg & 8 == 0 {
-            self.envelope
-                .clock_settled_no_ssg(registers, key_code, eg_counter);
-        } else {
-            let step = ssg::step(
-                &mut self.envelope,
-                registers,
-                key_code,
-                self.key,
-                KeyEdges::default(),
-            );
-            if step.resets_phase() {
-                self.phase = 0;
-            }
-            if !step.restarts_envelope() {
-                self.envelope
-                    .before_keys(registers, key_code, eg_counter, KeyEdges::default());
-            }
-            ssg::update_inversion(&mut self.envelope, registers);
+    pub(crate) fn build_cache(&self, key_code: u8) -> OpCache {
+        use crate::envelope::Phase;
+        let env = &self.registers.control.envelope;
+        let scale = &self.registers.scale;
+        OpCache {
+            tl_shifted: u16::from(scale.total_level & 0x7F) << 3,
+            am_mask: if scale.am_enabled { u16::MAX } else { 0 },
+            sustain_cmp: env.sustain_band() << 1,
+            rates: [
+                env.rate(Phase::Attack, key_code),
+                env.rate(Phase::Decay, key_code),
+                env.rate(Phase::Sustain, key_code),
+                env.rate(Phase::Release, key_code),
+            ],
         }
     }
 
-    /// This sample's output for a settled operator (`self.key != PendingRelease`).
+    /// Fast-path steady-state envelope clock for an SSG-EG-enabled operator.
     #[inline]
-    pub(crate) fn output_settled(&self, modulation: i32, am: u16) -> i32 {
+    pub(crate) fn clock_envelope_settled_ssg(&mut self, key_code: u8, eg_counter: Option<u16>) {
         let registers = &self.registers.control.envelope;
-        let envelope = if registers.ssg & 8 == 0 {
+        let step = ssg::step(
+            &mut self.envelope,
+            registers,
+            key_code,
+            self.key,
+            KeyEdges::default(),
+        );
+        if step.resets_phase() {
+            self.phase = 0;
+        }
+        if !step.restarts_envelope() {
+            self.envelope
+                .before_keys(registers, key_code, eg_counter, KeyEdges::default());
+        }
+        ssg::update_inversion(&mut self.envelope, registers);
+    }
+
+    /// This sample's output for a settled operator using precomputed [`OpCache`].
+    #[inline]
+    pub(crate) fn output_cached(
+        &self,
+        modulation: i32,
+        am: u16,
+        cache: &OpCache,
+        has_ssg: bool,
+    ) -> i32 {
+        let envelope = if !has_ssg {
             self.envelope.attenuation
         } else {
-            self.envelope.output(registers)
+            self.envelope.output(&self.registers.control.envelope)
         };
-        let scale = &self.registers.scale;
-        let attenuation = total_attenuation(envelope, scale.total_level, scale.am_enabled, am);
+        let attenuation = (envelope + cache.tl_shifted + (am & cache.am_mask))
+            .min(crate::tables::MAX_ATTENUATION);
+        if attenuation >= SILENT_ATTENUATION {
+            return 0;
+        }
         let phase = phase::phase_output(self.phase).wrapping_add_signed(modulation >> 1);
         sine_unit(phase, attenuation)
     }
