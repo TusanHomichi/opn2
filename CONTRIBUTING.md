@@ -20,8 +20,9 @@ audio, proprietary data and other emulator implementations out of patches.
 
 ## Check a change
 
-Rust 1.88 is the minimum supported version. The library and example have
-no third-party dependencies. From the repository root, run
+Rust 1.88 is the minimum supported version. The library is `#![no_std]` and
+the library and examples have no third-party dependencies. From the
+repository root, run
 
 ```sh
 cargo fmt --all --check

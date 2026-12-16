@@ -9,7 +9,9 @@ and SSG envelopes. The discrete YM2612 and linear YM3438 have distinct DACs.
 
 The library is `#![no_std]` with no dependencies, forbids unsafe code and
 has an [MIT license](LICENSE). It runs without a ROM, audio device, external
-chip library or emulator frontend.
+chip library or emulator frontend. For full Mega Drive / Genesis audio, pair
+it with the companion [sn76489](https://github.com/TusanHomichi/sn76489) PSG
+crate.
 
 ## Hear it
 
@@ -26,9 +28,12 @@ cargo run --release --example bench
 ```
 
 Open `tone.wav` in a player. You should hear a one-second stereo example
-with a sustained note and a short release. The example creates a new file
-and refuses to overwrite an existing one. Change the first operator's
-attenuation to hear how the modulator changes the timbre.
+with a sustained note and a short release. Both `tone` and `vgm` create a new
+file and refuse to overwrite an existing one. `vgm` also accepts `--ym2612` /
+`--ym3438`, `--linear` / `--band-limited`, `--filter none|md1|md1-va3|md2`,
+`--rate <hz>`, `--loops <n>`, `--fade <secs>` and `--mute <mask>`. Change the
+first operator's attenuation in `tone.rs` to hear how the modulator changes
+the timbre.
 
 ## Use it in a Rust project
 
