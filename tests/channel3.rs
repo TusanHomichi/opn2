@@ -241,3 +241,33 @@ fn a_mode_switch_is_heard_alike_however_the_special_pitches_were_written() {
         assert!(paired[0].is_some(), "S{} hears the switch", operator + 1);
     }
 }
+
+#[test]
+fn csm_holds_manual_keys_and_transitions_cleanly_between_modes() {
+    // Channel 3 with S4 manually keyed on via $28 and CSM firing every 200 samples.
+    // A manual key-on keeps S4 held across CSM overflows without re-triggering
+    // phase or envelope; disabling CSM mid-stream drops back cleanly to normal
+    // or special mode.
+    let mut chip = csm(0x80, 1024 - 200);
+    key(&mut chip, 2, 0x8); // manually hold S4 only
+    render(&mut chip, 300);
+    // S4 must stay in decay/sustain (not released by CSM ending), while S1..S3
+    // burst on each Timer A overflow and release afterward.
+    assert!(chip.channel_state(2).operators[3].key_on);
+    let burst_phase = chip.channel_state(2).operators[3].envelope_phase;
+    assert_ne!(burst_phase, opn2::EnvelopePhase::Release);
+
+    // Switch from CSM (0x80) to special mode without CSM (0x40) while Timer A
+    // keeps running: S1..S3 must fall silent and stop re-keying, while S4 stays on.
+    chip.write_register(0, 0x27, 0x41);
+    render(&mut chip, 1000);
+    let state = chip.channel_state(2);
+    for op in state.operators.iter().take(3) {
+        assert_eq!(op.envelope_phase, opn2::EnvelopePhase::Release);
+        assert_eq!(op.attenuation, 0x3FF);
+    }
+    assert_ne!(
+        state.operators[3].envelope_phase,
+        opn2::EnvelopePhase::Release
+    );
+}

@@ -9,6 +9,7 @@ use core::fmt;
 
 use crate::channel::{Channel, OPERATORS, Panned, key_delay};
 use crate::envelope::{Envelope, EnvelopeRegisters, Phase};
+use crate::filter::{FilterState, OutputFilter};
 use crate::key::{AttackWrite, Edges, KeyLine, KeyState, Written};
 use crate::lfo::Lfo;
 use crate::operator::{ControlRegisters, Operator, OperatorRegisters, RateLine, ScaleRegisters};
@@ -22,10 +23,10 @@ use crate::timing::{CHANNEL_TIMING, Delay, MAX_FM_LATCH, MAX_KEY_DELAY, MAX_OUTP
 use crate::{Address, ChipVariant, MASTER_CLOCKS_PER_SAMPLE, Opn2};
 
 const MAGIC: [u8; 4] = *b"OPN2";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 /// Exact byte length of a serialized [`Opn2`] snapshot.
-pub const STATE_SIZE: usize = 2279;
+pub const STATE_SIZE: usize = 2320;
 
 /// Error returned when saving to a wrong-sized slice or loading a corrupt
 /// snapshot.
@@ -100,6 +101,10 @@ impl<'a> Writer<'a> {
         self.pos += 8;
     }
 
+    fn f64(&mut self, value: f64) {
+        self.u64(value.to_bits());
+    }
+
     fn bytes(&mut self, slice: &[u8]) {
         let end = self.pos + slice.len();
         self.buf[self.pos..end].copy_from_slice(slice);
@@ -157,6 +162,14 @@ impl<'a> Reader<'a> {
         bytes.copy_from_slice(&self.buf[self.pos..self.pos + 8]);
         self.pos += 8;
         u64::from_le_bytes(bytes)
+    }
+
+    fn f64(&mut self, field: &'static str) -> Result<f64, StateError> {
+        let val = f64::from_bits(self.u64());
+        if !val.is_finite() {
+            return Err(StateError::InvalidData(field));
+        }
+        Ok(val)
     }
 
     fn magic(&mut self) -> [u8; 4] {
@@ -607,7 +620,7 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
     w.u8(chip.eg_divider);
     w.u16(chip.eg_counter);
     w.u8(chip.channel_mute_mask);
-    w.u8(0);
+    w.bool(chip.drop_writes_while_busy);
 
     w.bool(chip.lfo.enabled);
     w.u8(chip.lfo.frequency);
@@ -636,6 +649,23 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
     for &[left, right] in &chip.resampler.history {
         w.i32(left);
         w.i32(right);
+    }
+
+    let (filter_tag, filter_cutoff) = match chip.output_filter.kind {
+        OutputFilter::None => (0u8, 0u32),
+        OutputFilter::MegaDriveModel1 => (1, 0),
+        OutputFilter::MegaDriveModel1Va3 => (2, 0),
+        OutputFilter::MegaDriveModel2 => (3, 0),
+        OutputFilter::LowPass { cutoff_hz } => (4, cutoff_hz),
+    };
+    w.u8(filter_tag);
+    w.u32(filter_cutoff);
+    w.u32(chip.output_filter.rate_hz);
+    for &z in &chip.output_filter.z1 {
+        w.f64(z);
+    }
+    for &z in &chip.output_filter.z2 {
+        w.f64(z);
     }
 
     debug_assert_eq!(w.pos, STATE_SIZE);
@@ -696,7 +726,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
     if channel_mute_mask > crate::ALL_CHANNELS_MASK {
         return Err(StateError::InvalidData("channel_mute_mask"));
     }
-    let _pad = r.u8();
+    let drop_writes_while_busy = r.bool("drop_writes_while_busy")?;
 
     let lfo = Lfo {
         enabled: r.bool("lfo.enabled")?,
@@ -759,6 +789,27 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
         fraction,
     };
 
+    let filter_tag = r.u8();
+    let filter_cutoff = r.u32();
+    let filter_kind = match filter_tag {
+        0 => OutputFilter::None,
+        1 => OutputFilter::MegaDriveModel1,
+        2 => OutputFilter::MegaDriveModel1Va3,
+        3 => OutputFilter::MegaDriveModel2,
+        4 => OutputFilter::LowPass {
+            cutoff_hz: filter_cutoff,
+        },
+        _ => return Err(StateError::InvalidData("output filter kind")),
+    };
+    let filter_rate = r.u32();
+    let z1 = [r.f64("filter.z1[0]")?, r.f64("filter.z1[1]")?];
+    let z2 = [r.f64("filter.z2[0]")?, r.f64("filter.z2[1]")?];
+    let mut output_filter = FilterState::new(filter_kind);
+    output_filter.rate_hz = filter_rate;
+    output_filter.z1 = z1;
+    output_filter.z2 = z2;
+    output_filter.recompute_coefficients();
+
     debug_assert_eq!(r.pos, STATE_SIZE);
     Ok(Opn2 {
         variant,
@@ -776,6 +827,8 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
         eg_divider,
         eg_counter,
         channel_mute_mask,
+        drop_writes_while_busy,
         resampler,
+        output_filter,
     })
 }

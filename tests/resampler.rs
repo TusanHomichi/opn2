@@ -4,7 +4,7 @@
 mod common;
 
 use common::{crossing_frequency, expected_frequency, program_voice, sine, sine_operators};
-use opn2::{ChipVariant, MASTER_CLOCKS_PER_SAMPLE, Opn2, ResampleMode};
+use opn2::{ChipVariant, MASTER_CLOCKS_PER_SAMPLE, Opn2, OutputFilter, ResampleMode};
 
 fn rendered(chip: &mut Opn2, rate: u32, chunks: &[usize]) -> Vec<[f32; 2]> {
     let mut out = Vec::new();
@@ -165,4 +165,42 @@ fn render_stereo_i16_matches_f32_scaled_for_both_modes() {
             }
         }
     }
+}
+
+#[test]
+fn output_filters_are_chunk_independent_and_attenuate_high_frequencies() {
+    // High-frequency sine (~8.3 kHz: block 7, fnum 0x500, MUL 2) is well above
+    // the 3.39 kHz Model 1 / Model 2 cutoff.
+    let peak_of = |filter: OutputFilter| {
+        let mut whole = sine(7, 0x500, 2)
+            .with_resample_mode(ResampleMode::BandLimited)
+            .with_output_filter(filter);
+        let frames = rendered(&mut whole, 48_000, &[4096]);
+
+        let mut split = sine(7, 0x500, 2)
+            .with_resample_mode(ResampleMode::BandLimited)
+            .with_output_filter(filter);
+        let chunks = rendered(&mut split, 48_000, &[13, 37, 251, 799, 2996]);
+        assert_eq!(chunks, frames, "{filter:?} chunk independence");
+
+        frames[1024..]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max)
+    };
+
+    let unfiltered = peak_of(OutputFilter::None);
+    let md1 = peak_of(OutputFilter::MegaDriveModel1);
+    let md1_va3 = peak_of(OutputFilter::MegaDriveModel1Va3);
+    let md2 = peak_of(OutputFilter::MegaDriveModel2);
+
+    assert!(
+        md1 < unfiltered * 0.5,
+        "MD1 ({md1}) < unfiltered ({unfiltered})"
+    );
+    assert!(md1_va3 < md1, "MD1 VA3 ({md1_va3}) < MD1 ({md1})");
+    assert!(
+        md2 < md1 * 0.5,
+        "2nd-order MD2 ({md2}) < 1st-order MD1 ({md1})"
+    );
 }

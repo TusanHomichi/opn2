@@ -503,3 +503,76 @@ fn a_modulators_total_level_is_heard_through_its_carrier() {
         );
     }
 }
+
+#[test]
+fn every_direct_modulation_link_follows_the_twelve_slot_pipeline() {
+    // Channel 1 (TL latencies: S1=2, S2=2, S3=2, S4=1).
+    // Compute order is S1 (0), S3 (6), S2 (12), S4 (18) with PIPELINE_SLOTS=12:
+    //   Same-sample (+0): S1->S2, S1->S4, S3->S4
+    //   1-sample delay (+1): S1->S3, S2->S3, S2->S4
+    // Check direct links into carriers (and chains where an intermediate
+    // operator is held steady at TL 0 so a TL 0x7F->0x10 write on `source`
+    // propagates directly into the carrier).
+    let link_latency = |algorithm: u8, source: usize, active_ops: &[usize]| {
+        let mut patches = [Operator::SILENT; 4];
+        for &op in active_ops {
+            patches[op] = SOLO;
+        }
+        patches[source] = Operator {
+            total_level: 0x7F,
+            ..SOLO
+        };
+        latencies_of(drained(0, algorithm, patches), |chip| {
+            write_operator_register(chip, 0, source, 0x40, 0x10);
+        })
+    };
+
+    // Direct links into carriers:
+    //   Alg 4: S1 -> S2 (same sample => S1 TL latency 2)
+    assert_eq!(link_latency(4, 0, &[1]), every_write(2), "alg 4 S1->S2");
+    //   Alg 5: S1 -> S2 (same sample => 2), S1 -> S3 (delayed => 3), S1 -> S4 (same sample => 2)
+    assert_eq!(link_latency(5, 0, &[1]), every_write(2), "alg 5 S1->S2");
+    assert_eq!(link_latency(5, 0, &[2]), every_write(3), "alg 5 S1->S3");
+    assert_eq!(link_latency(5, 0, &[3]), every_write(2), "alg 5 S1->S4");
+    //   Alg 6: S1 -> S2 (same sample => 2)
+    assert_eq!(link_latency(6, 0, &[1]), every_write(2), "alg 6 S1->S2");
+    //   Alg 2: S1 -> S4 (same sample => 2), S3 -> S4 (same sample => 2)
+    assert_eq!(link_latency(2, 0, &[3]), every_write(2), "alg 2 S1->S4");
+    assert_eq!(link_latency(2, 2, &[3]), every_write(2), "alg 2 S3->S4");
+    //   Alg 3: S2 -> S4 (delayed => 3), S3 -> S4 (same sample => 2)
+    assert_eq!(link_latency(3, 1, &[3]), every_write(3), "alg 3 S2->S4");
+    assert_eq!(link_latency(3, 2, &[3]), every_write(2), "alg 3 S3->S4");
+    //   Alg 4: S3 -> S4 (same sample => 2)
+    assert_eq!(link_latency(4, 2, &[3]), every_write(2), "alg 4 S3->S4");
+
+    // Two-hop links involving S1->S3 and S2->S3 (both delayed +1, then S3->S4 same-sample +0):
+    //   Alg 1: S1 -> S3 -> S4 (2 + 1 + 0 = 3), S2 -> S3 -> S4 (2 + 1 + 0 = 3)
+    assert_eq!(
+        link_latency(1, 0, &[2, 3]),
+        every_write(3),
+        "alg 1 S1->S3->S4"
+    );
+    assert_eq!(
+        link_latency(1, 1, &[2, 3]),
+        every_write(3),
+        "alg 1 S2->S3->S4"
+    );
+    //   Alg 2: S2 -> S3 -> S4 (2 + 1 + 0 = 3)
+    assert_eq!(
+        link_latency(2, 1, &[2, 3]),
+        every_write(3),
+        "alg 2 S2->S3->S4"
+    );
+    //   Alg 3: S1 -> S2 -> S4 (2 + 0 + 1 = 3)
+    assert_eq!(
+        link_latency(3, 0, &[1, 3]),
+        every_write(3),
+        "alg 3 S1->S2->S4"
+    );
+    //   Alg 0: S1 -> S2 -> S3 -> S4 (2 + 0 + 1 + 0 = 3)
+    assert_eq!(
+        link_latency(0, 0, &[1, 2, 3]),
+        every_write(3),
+        "alg 0 S1->S2->S3->S4"
+    );
+}

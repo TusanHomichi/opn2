@@ -88,18 +88,20 @@ impl Resampler {
     }
 
     /// Fills `out` with 16-bit PCM frames at `rate_hz` (`f32 × 32768`,
-    /// rounded to nearest and clamped to `i16::MIN..=i16::MAX`).
+    /// rounded to nearest and clamped to `i16::MIN..=i16::MAX`), applying
+    /// `post` to each `f32` frame before quantization.
     pub(crate) fn render_i16(
         &mut self,
         master_clock_hz: u32,
         rate_hz: u32,
         out: &mut [[i16; 2]],
         mut native: impl FnMut() -> [i32; 2],
+        mut post: impl FnMut([f32; 2]) -> [f32; 2],
     ) {
         self.prepare(rate_hz, &mut native);
         let denominator = denominator_for(rate_hz);
         for frame in out {
-            let [left, right] = self.sample(denominator);
+            let [left, right] = post(self.sample(denominator));
             *frame = [f32_to_i16(left), f32_to_i16(right)];
             self.step(master_clock_hz, denominator, &mut native);
         }

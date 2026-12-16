@@ -4,7 +4,9 @@
 mod common;
 
 use common::{Operator, key, set_algorithm, set_operator, set_pitch};
-use opn2::{ChipVariant, Opn2, PAL_MASTER_CLOCK_HZ, ResampleMode, STATE_SIZE, StateError};
+use opn2::{
+    ChipVariant, Opn2, OutputFilter, PAL_MASTER_CLOCK_HZ, ResampleMode, STATE_SIZE, StateError,
+};
 
 /// Builds a chip exercising every subsystem: all six channels, feedback,
 /// LFO, SSG-EG, Channel 3 special/CSM mode, timers, DAC, pending key edges,
@@ -12,7 +14,8 @@ use opn2::{ChipVariant, Opn2, PAL_MASTER_CLOCK_HZ, ResampleMode, STATE_SIZE, Sta
 fn busy_chip(variant: ChipVariant, mode: ResampleMode) -> Opn2 {
     let mut chip = Opn2::new(variant)
         .with_master_clock(PAL_MASTER_CLOCK_HZ)
-        .with_resample_mode(mode);
+        .with_resample_mode(mode)
+        .with_output_filter(OutputFilter::MegaDriveModel2);
     chip.set_channel_mute_mask(0b000100);
     chip.write_register(0, 0x22, 0x0E); // LFO on, rate 6
     chip.write_register(0, 0x24, 0xE0);
@@ -76,6 +79,11 @@ fn save_and_load_state_is_bit_exact_for_native_and_resampled_streams() {
             assert_eq!(restored.variant(), original.variant());
             assert_eq!(restored.master_clock_hz(), original.master_clock_hz());
             assert_eq!(restored.resample_mode(), original.resample_mode());
+            assert_eq!(restored.output_filter(), original.output_filter());
+            assert_eq!(
+                restored.drop_writes_while_busy(),
+                original.drop_writes_while_busy()
+            );
             assert_eq!(restored.channel_mute_mask(), original.channel_mute_mask());
             assert_eq!(restored.read_status(), original.read_status());
             assert_eq!(

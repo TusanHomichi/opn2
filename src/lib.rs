@@ -183,10 +183,11 @@
 //!
 //! # Not modeled
 //!
-//! - Writes landing within a sample rather than on its boundary (above),
-//!   dropping writes that arrive while the busy flag is high, and the LSI
-//!   test registers (`$21`, `$2C`).
-//! - The analog output filter of any particular console.
+//! - Writes landing within a sample rather than on its boundary (above) and
+//!   the LSI test registers (`$21`, `$2C`).
+//! - Dropping data writes while busy and console analog low-pass filtering
+//!   are off by default; opt in with [`Opn2::with_drop_writes_while_busy`]
+//!   and [`Opn2::with_output_filter`].
 //!
 //! The model choices public documentation leaves open are listed where they
 //! are made. The main ones are the pipeline delays between operators (see
@@ -203,6 +204,7 @@ mod readme {}
 
 mod channel;
 mod envelope;
+mod filter;
 mod inspect;
 mod key;
 mod lfo;
@@ -217,11 +219,13 @@ mod tables;
 mod timer;
 mod timing;
 
+pub use filter::{MODEL1_VA0_CUTOFF_HZ, MODEL1_VA3_CUTOFF_HZ, MODEL2_CUTOFF_HZ, OutputFilter};
 pub use inspect::{ChannelState, EnvelopePhase, LfoState, OperatorState, TimerState};
 pub use resample::ResampleMode;
 pub use state::{STATE_SIZE, StateError};
 
 use channel::Channel;
+use filter::FilterState;
 use lfo::Lfo;
 use registers::SpecialPitches;
 use resample::Resampler;
@@ -340,7 +344,10 @@ pub struct Opn2 {
     eg_counter: u16,
     /// Host mixer mute mask (bits 0..=5 mute channels 1..=6 in the output).
     channel_mute_mask: u8,
+    /// When true, data port writes arriving while the busy flag is high are ignored.
+    drop_writes_while_busy: bool,
     resampler: Resampler,
+    output_filter: FilterState,
 }
 
 impl Opn2 {
@@ -384,6 +391,48 @@ impl Opn2 {
         self.resampler.mode
     }
 
+    /// Selects an optional console analog output low-pass filter applied by
+    /// [`Opn2::render_stereo_f32`] and [`Opn2::render_stereo_i16`].
+    #[must_use]
+    pub fn with_output_filter(mut self, filter: OutputFilter) -> Self {
+        self.set_output_filter(filter);
+        self
+    }
+
+    /// Changes the optional console analog output low-pass filter, resetting
+    /// the filter's internal state if the filter changed.
+    pub fn set_output_filter(&mut self, filter: OutputFilter) {
+        if self.output_filter.kind != filter {
+            self.output_filter = FilterState::new(filter);
+        }
+    }
+
+    /// The active optional output filter.
+    pub fn output_filter(&self) -> OutputFilter {
+        self.output_filter.kind
+    }
+
+    /// Configures whether data port writes arriving while [`Opn2::is_busy`]
+    /// is true are dropped (strict hardware bus mode) rather than applied.
+    /// Defaults to `false`.
+    #[must_use]
+    pub fn with_drop_writes_while_busy(mut self, drop: bool) -> Self {
+        self.drop_writes_while_busy = drop;
+        self
+    }
+
+    /// Sets whether data port writes arriving while [`Opn2::is_busy`] is true
+    /// are dropped. Defaults to `false`.
+    pub fn set_drop_writes_while_busy(&mut self, drop: bool) {
+        self.drop_writes_while_busy = drop;
+    }
+
+    /// Whether data port writes arriving while [`Opn2::is_busy`] is true are
+    /// dropped.
+    pub fn drop_writes_while_busy(&self) -> bool {
+        self.drop_writes_while_busy
+    }
+
     fn power_on(variant: ChipVariant, master_clock_hz: u32) -> Self {
         Opn2 {
             variant,
@@ -401,19 +450,26 @@ impl Opn2 {
             eg_divider: EG_RESET_DIVIDER,
             eg_counter: 0,
             channel_mute_mask: 0,
+            drop_writes_while_busy: false,
             resampler: Resampler::default(),
+            output_filter: FilterState::default(),
         }
     }
 
     /// Returns the chip to its power-on state: every register, envelope,
-    /// phase, timer and the resampler. The variant, clock, resample mode and
-    /// host channel mute mask stay.
+    /// phase, timer, the resampler and filter delay state. The variant, clock,
+    /// resample mode, output filter selection, busy-drop setting and host
+    /// channel mute mask stay.
     pub fn reset(&mut self) {
         let mute_mask = self.channel_mute_mask;
+        let drop_busy = self.drop_writes_while_busy;
         let resample_mode = self.resampler.mode;
+        let output_filter = self.output_filter.kind;
         *self = Self::power_on(self.variant, self.master_clock_hz);
         self.channel_mute_mask = mute_mask;
+        self.drop_writes_while_busy = drop_busy;
         self.resampler = Resampler::new(resample_mode);
+        self.output_filter = FilterState::new(output_filter);
     }
 
     /// Serializes the complete chip state into a deterministic [`STATE_SIZE`]-byte
@@ -476,6 +532,9 @@ impl Opn2 {
                 }
             }
             _ => {
+                if self.drop_writes_while_busy && self.busy_clocks > 0 {
+                    return;
+                }
                 self.busy_clocks = BUSY_MASTER_CLOCKS;
                 self.apply_register(self.address.bank, self.address.register, value);
             }
@@ -506,6 +565,11 @@ impl Opn2 {
     /// Whether the status busy flag (bit 7) is currently asserted.
     pub fn is_busy(&self) -> bool {
         self.busy_clocks > 0
+    }
+
+    /// Remaining master clocks until the status busy flag clears (0 when ready).
+    pub fn busy_master_clocks_remaining(&self) -> u32 {
+        self.busy_clocks
     }
 
     /// A read through the chip's four bus ports (`port` taken modulo 4).
@@ -740,21 +804,38 @@ impl Opn2 {
             self.clock_native_sample()
         });
         self.resampler = resampler;
+        self.output_filter.prepare(sample_rate_hz);
+        if !matches!(
+            self.output_filter.kind,
+            OutputFilter::None | OutputFilter::LowPass { cutoff_hz: 0 }
+        ) {
+            for frame in out {
+                *frame = self.output_filter.process(*frame);
+            }
+        }
     }
 
     /// Fills `out` with 16-bit PCM `[left, right]` frames at `sample_rate_hz`,
-    /// resampled using the active [`ResampleMode`] and scaled so ±1.0 maps to
-    /// ±32768 (rounded and clamped to `i16::MIN..=i16::MAX`).
+    /// resampled using the active [`ResampleMode`], passed through the active
+    /// [`OutputFilter`], and scaled so ±1.0 maps to ±32768 (rounded and
+    /// clamped to `i16::MIN..=i16::MAX`).
     ///
     /// # Panics
     ///
     /// Panics when `sample_rate_hz` is 0.
     pub fn render_stereo_i16(&mut self, sample_rate_hz: u32, out: &mut [[i16; 2]]) {
         let mut resampler = self.resampler;
-        resampler.render_i16(self.master_clock_hz, sample_rate_hz, out, || {
-            self.clock_native_sample()
-        });
+        let mut filter = self.output_filter;
+        filter.prepare(sample_rate_hz);
+        resampler.render_i16(
+            self.master_clock_hz,
+            sample_rate_hz,
+            out,
+            || self.clock_native_sample(),
+            |frame| filter.process(frame),
+        );
         self.resampler = resampler;
+        self.output_filter = filter;
     }
 }
 

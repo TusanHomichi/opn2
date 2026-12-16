@@ -304,6 +304,33 @@ fn busy_flag_holds_for_192_master_clocks_after_data_writes() {
 }
 
 #[test]
+fn drop_writes_while_busy_ignores_data_writes_until_192_clocks_elapse() {
+    let mut chip = Opn2::new(ChipVariant::Ym2612Discrete).with_drop_writes_while_busy(true);
+    assert!(chip.drop_writes_while_busy());
+
+    chip.write_register(0, 0x2B, 0x80); // enables DAC, sets busy = 192
+    assert!(chip.dac_enabled());
+    assert_eq!(chip.busy_master_clocks_remaining(), 192);
+
+    // Writing $2A while busy must be dropped and must not reload busy_clocks.
+    chip.advance_master_clocks(100, |_| {});
+    assert_eq!(chip.busy_master_clocks_remaining(), 92);
+    chip.write_register(0, 0x2A, 0xFF);
+    assert_eq!(chip.dac_sample(), 0x80, "data write dropped while busy");
+    assert_eq!(chip.busy_master_clocks_remaining(), 92);
+
+    // Once the remaining 92 master clocks elapse, writes succeed again.
+    chip.advance_master_clocks(92, |_| {});
+    assert_eq!(chip.busy_master_clocks_remaining(), 0);
+    chip.write_register(0, 0x2A, 0xFF);
+    assert_eq!(chip.dac_sample(), 0xFF);
+
+    // Setting persists across reset.
+    chip.reset();
+    assert!(chip.drop_writes_while_busy());
+}
+
+#[test]
 fn read_port_distinguishes_discrete_and_cmos_variants() {
     let mut discrete = Opn2::new(ChipVariant::Ym2612Discrete);
     let mut cmos = Opn2::new(ChipVariant::Ym3438Cmos);
