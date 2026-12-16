@@ -30,7 +30,7 @@ cargo run --release --example bench
 Open `tone.wav` in a player. You should hear a one-second stereo example
 with a sustained note and a short release. Both `tone` and `vgm` create a new
 file and refuse to overwrite an existing one. `vgm` also accepts `--ym2612` /
-`--ym3438`, `--linear` / `--band-limited`, `--filter none|md1|md1-va3|md2`,
+`--ym3438`, `--linear` / `--band-limited`, `--filter none|md1|md1-va3|md2|dc-block|lp:<hz>`,
 `--rate <hz>`, `--loops <n>`, `--fade <secs>` and `--mute <mask>`. Change the
 first operator's attenuation in `tone.rs` to hear how the modulator changes
 the timbre.
@@ -71,7 +71,8 @@ resampler at the same phase. For real-time use, build with optimizations.
 | Master-clock stepping with busy flag | `advance_master_clocks(clocks, on_sample)` and `read_status()` |
 | Native stereo, 16-bit PCM, or per-channel output | `clock_native_sample()`, `clock_sample_i16()`, or `clock_native_channels()` |
 | Resampled stereo frames (`f32` or `i16`) | `render_stereo_f32(rate_hz, &mut frames)` or `render_stereo_i16(...)` |
-| Anti-aliased resampling & analog LPF | `with_resample_mode(ResampleMode::BandLimited)` and `with_output_filter(...)` |
+| Additive mixing into an existing stereo buffer | `mix_stereo_f32(rate_hz, gain, &mut frames)` or `mix_stereo_i16(...)` |
+| Anti-aliased resampling, DC block & analog LPF | `with_resample_mode(ResampleMode::BandLimited)` and `with_output_filter(...)` |
 | Strict busy-write dropping | `with_drop_writes_while_busy(true)` |
 | Host channel muting and state inspection | `set_channel_muted(ch, muted)`, `channel_state(ch)`, `lfo_state()`, `timer_state()` |
 | Deterministic binary save states | `save_state()` / `save_state_into(&mut buf)` and `load_state(&buf)` |
