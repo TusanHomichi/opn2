@@ -64,6 +64,8 @@ fn busy_chip(variant: ChipVariant, mode: ResampleMode) -> Opn2 {
     chip.write_register(0, 0x28, 0x00); // key off
     chip.write_register(0, 0x28, 0xF0); // immediate re-key
     chip.advance_master_clocks(73, |_| {});
+    // Trigger an active mid-sample partial 24-slot state (cursor == 12) before saving!
+    chip.write_register(0, 0x4C, 0x12);
     chip
 }
 

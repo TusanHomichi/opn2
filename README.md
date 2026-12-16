@@ -68,7 +68,7 @@ resampler at the same phase. For real-time use, build with optimizations.
 | --- | --- |
 | Register writes by bank (0 or 1) | `write_register(bank, register, value)` |
 | Physical bus port reads and writes | `write_port(port, value)` and `read_port(port)` |
-| Master-clock stepping with 24-slot skew & busy flag | `advance_master_clocks(clocks, on_sample)`, `current_slot()`, and `read_status()` |
+| Master-clock stepping with 24-slot TDM & busy flag | `advance_master_clocks(clocks, on_sample)`, `current_slot()`, and `read_status()` |
 | Native stereo, batch, 16-bit PCM, or per-channel | `clock_native_sample()`, `clock_native_samples(&mut buf)`, `clock_samples_i16(&mut buf)`, `clock_native_channels()` |
 | Resampled stereo frames (`f32` or `i16`) | `render_stereo_f32(rate_hz, &mut frames)` or `render_stereo_i16(...)` |
 | Additive mixing into an existing stereo buffer | `mix_stereo_f32(rate_hz, gain, &mut frames)` or `mix_stereo_i16(...)` |
@@ -80,23 +80,26 @@ resampler at the same phase. For real-time use, build with optimizations.
 
 ## Timing and fidelity
 
-Each native frame takes 144 master clocks. The default is the NTSC clock.
-A register write takes effect at a native sample boundary with a
-register-specific pipeline delay; data port writes assert the status busy
-flag (bit 7) for 192 master clocks (32 internal ticks). Use native or
-master-clock stepping to schedule writes and poll status precisely. The
-resampler buffers native samples ahead of its output (2 in linear mode, 17
-in band-limited mode), so mixing direct and resampled calls on the same
-instance skips samples.
+Each native frame takes 144 master clocks (24 six-clock operator slots).
+The default is the NTSC clock. Register writes at a sample boundary run on
+the fast whole-sample path with register-specific pipeline delays; writes
+landing mid-sample via `advance_master_clocks` lazily step the 24-slot TDM
+pipeline to the exact landing slot so even multiple writes to the same
+register within one sample take effect at their own slot. Data port writes
+assert the status busy flag (bit 7) for 192 master clocks (32 internal
+ticks). Use native or master-clock stepping to schedule writes and poll
+status precisely. The resampler buffers native samples ahead of its output
+(2 in linear mode, 17 in band-limited mode), so mixing direct and resampled
+calls on the same instance skips samples.
 
 The discrete DAC (`ChipVariant::Ym2612Discrete`) has a nonzero output at rest.
 Choose `ChipVariant::Ym3438Cmos` (standalone CMOS, status on port 0) or
 `ChipVariant::Ym3438Asic` (Mega Drive 2 integrated ASIC, linear DAC with
 4-port status mirroring) for a linear DAC with a zero baseline. Optional Mega
 Drive analog low-pass filters and DC blocking (`OutputFilter`), strict
-write-dropping while busy (`with_drop_writes_while_busy`), 24-slot mid-sample
-write skew via `advance_master_clocks`, and LSI test registers (`$21` and
-`$2C`) are supported.
+write-dropping while busy (`with_drop_writes_while_busy`), lazy 24-slot
+intra-sample TDM execution, and LSI test registers (`$21` including bits
+6–7 serial slot output readback, and `$2C`) are supported.
 
 This is an independent implementation derived from public documentation,
 published hardware research and black-box comparisons with Nuked OPN2.

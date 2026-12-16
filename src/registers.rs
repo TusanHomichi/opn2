@@ -146,16 +146,25 @@ impl SpecialPitches {
 }
 
 impl Opn2 {
-    /// Applies one register write to bank 0 or 1, capturing the current
-    /// mid-sample TDM slot (`0..24`) for sub-sample write skew.
+    /// Applies one register write to bank 0 or 1. When the write arrives
+    /// mid-sample (`current_slot() > 0`), advances the 24-slot TDM engine up
+    /// to the exact landing slot before mutating registers so earlier slots
+    /// evaluate with the prior register state and multiple mid-sample writes
+    /// to the same register each take effect at their exact slot.
     pub(crate) fn apply_register(&mut self, bank: u8, register: u8, value: u8) {
         let landing_slot = self.current_slot();
+        if landing_slot > 0 {
+            self.core.advance_slots_to(landing_slot);
+        }
         match register {
             0x20..=0x2F if bank == 0 => self.apply_global(register, value, landing_slot),
             0x30..=0x9F => {
                 let Some(channel) = channel_index(bank, register) else {
                     return;
                 };
+                if landing_slot > 0 {
+                    self.core.channels[channel].commit_qualified_before_overwrite(landing_slot);
+                }
                 let operator = REGISTER_OPERATOR[usize::from((register >> 2) & 3)];
                 self.core.channels[channel].operators[operator].write(register >> 4, value);
                 self.core.channels[channel].mark_unsettled_at_slot(landing_slot);
@@ -182,6 +191,10 @@ impl Opn2 {
             0x27 => {
                 let mode = value >> 6;
                 if self.core.channel3_mode != mode {
+                    if landing_slot > 0 {
+                        self.core.channels[CHANNEL_3]
+                            .commit_qualified_before_overwrite(landing_slot);
+                    }
                     self.core.channel3_mode = mode;
                     self.core.channels[CHANNEL_3].mark_unsettled_at_slot(landing_slot);
                 }
@@ -193,6 +206,9 @@ impl Opn2 {
                     code @ 4..=6 => usize::from(code - 1),
                     _ => return,
                 };
+                if landing_slot > 0 {
+                    self.core.channels[channel].commit_qualified_before_overwrite(landing_slot);
+                }
                 let pitches = self.core.channel_pitches(channel);
                 self.core.channels[channel].write_keys(value, pitches);
                 if landing_slot > 0 {
@@ -210,6 +226,9 @@ impl Opn2 {
         let special = usize::from(register & 3);
         match register & 0xFC {
             0xA8 | 0xAC if bank == 0 && special < 3 => {
+                if landing_slot > 0 {
+                    self.core.channels[CHANNEL_3].commit_qualified_before_overwrite(landing_slot);
+                }
                 let registers = &mut self.core.special.0[SPECIAL_OPERATOR[special]];
                 if register & 4 == 0 {
                     registers.write_low(value);
@@ -226,6 +245,9 @@ impl Opn2 {
             return;
         };
         let channel = &mut self.core.channels[channel];
+        if landing_slot > 0 {
+            channel.commit_qualified_before_overwrite(landing_slot);
+        }
         match register & 0xFC {
             0xA0 => {
                 channel.pitch.write_low(value);

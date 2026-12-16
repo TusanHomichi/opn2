@@ -733,3 +733,100 @@ fn batch_native_apis_match_single_sample_bit_for_bit() {
         assert_eq!(got_i16, expected_i16, "{variant:?} batch i16");
     }
 }
+
+#[test]
+fn multiple_mid_sample_writes_to_same_register_each_apply_at_their_slot() {
+    // Channel 1 (index 0) S4 sits at slot 18 (first slot of Input::Scale is 14).
+    // Start silent (TL = 0x7F) on a keyed S4 sine.
+    let setup = || {
+        let mut c = Opn2::new(ChipVariant::Ym3438Cmos);
+        common::set_algorithm(&mut c, 0, 7, 0);
+        set_operator(&mut c, 0, 3, Operator::SINE.with_total_level(0x7F));
+        set_pitch(&mut c, 0, 4, 640);
+        key(&mut c, 0, 0x8);
+        render(&mut c, 12);
+        c
+    };
+
+    // Case 1: Write #1 (loud TL=0) at slot 0, then Write #2 (mute TL=0x7F) at
+    // slot 19 (AFTER slot 18 already executed!). Sample 1 (latched from sample 0)
+    // must hear Write #1 (loud); sample 2 must hear Write #2 (silent).
+    let mut after_exec = setup();
+    after_exec.write_register(0, 0x4C, 0x00); // slot 0: loud
+    after_exec.advance_master_clocks(19 * opn2::MASTER_CLOCKS_PER_SLOT, |_| {});
+    assert_eq!(after_exec.current_slot(), 19);
+    after_exec.write_register(0, 0x4C, 0x7F); // slot 19: mute after slot 18 ran
+    let mut out1 = Vec::new();
+    after_exec.advance_master_clocks(5 * opn2::MASTER_CLOCKS_PER_SLOT, |s| out1.push(s));
+    out1.extend(render(&mut after_exec, 3));
+    assert_eq!(out1[0], [0, 0], "sample 0 carries previous silent latch");
+    assert_ne!(
+        out1[1],
+        [0, 0],
+        "sample 1 hears Write #1 (loud) from slot 18"
+    );
+    assert_eq!(out1[2], [0, 0], "sample 2 hears Write #2 (muted)");
+
+    // Case 2: Write #1 (loud TL=0) at slot 0, then Write #2 (mute TL=0x7F) at
+    // slot 16 (before slot 18 runs, but 18 < 14 + 16 so Write #2 misses slot 18
+    // while Write #1 already qualified!). Sample 1 still hears Write #1, sample 2
+    // hears Write #2.
+    let mut late_override = setup();
+    late_override.write_register(0, 0x4C, 0x00);
+    late_override.advance_master_clocks(16 * opn2::MASTER_CLOCKS_PER_SLOT, |_| {});
+    late_override.write_register(0, 0x4C, 0x7F);
+    let mut out2 = Vec::new();
+    late_override.advance_master_clocks(8 * opn2::MASTER_CLOCKS_PER_SLOT, |s| out2.push(s));
+    out2.extend(render(&mut late_override, 3));
+    assert_ne!(
+        out2[1],
+        [0, 0],
+        "slot 18 keeps Write #1 when Write #2 is at slot 16"
+    );
+    assert_eq!(out2[2], [0, 0], "sample 2 hears Write #2");
+
+    // Case 3: Write #1 (loud TL=0) at slot 0, then Write #2 (mute TL=0x7F) at
+    // slot 2 (18 >= 14 + 2 = 16, so Write #2 overrides Write #1 before slot 18!).
+    let mut early_override = setup();
+    early_override.write_register(0, 0x4C, 0x00);
+    early_override.advance_master_clocks(2 * opn2::MASTER_CLOCKS_PER_SLOT, |_| {});
+    early_override.write_register(0, 0x4C, 0x7F);
+    let mut out3 = Vec::new();
+    early_override.advance_master_clocks(22 * opn2::MASTER_CLOCKS_PER_SLOT, |s| out3.push(s));
+    out3.extend(render(&mut early_override, 3));
+    assert_eq!(out3[1], [0, 0], "slot 18 sees early Write #2 override");
+    assert_eq!(out3[2], [0, 0]);
+}
+
+#[test]
+fn test_register_21_bits_6_7_read_back_live_operator_slot_output() {
+    let mut chip = sine(4, 640, 1);
+    render(&mut chip, 25);
+
+    // Enable serial output readback (bit 6 = 0x40; bit 7 selects LSB/MSB).
+    chip.write_register(0, 0x21, 0x40);
+    let mut non_zero_words = 0;
+    for _ in 0..24 {
+        chip.advance_master_clocks(opn2::MASTER_CLOCKS_PER_SLOT, |_| {});
+        chip.write_register(0, 0x21, 0x40);
+        let lo = chip.read_status();
+        chip.write_register(0, 0x21, 0xC0);
+        let hi = chip.read_status();
+        let word = i16::from_le_bytes([lo, hi]);
+        if word != 0 {
+            non_zero_words += 1;
+            assert!(
+                word.abs() <= 8168,
+                "14-bit operator sample out of range: {word}"
+            );
+        }
+    }
+    assert!(
+        non_zero_words >= 1,
+        "at least S4's active slot should emit a non-zero 14-bit word"
+    );
+
+    // Clearing bit 6 restores normal timer/busy status readback.
+    chip.write_register(0, 0x21, 0x00);
+    assert_eq!(chip.read_status() & 0x7C, 0);
+}

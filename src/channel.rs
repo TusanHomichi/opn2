@@ -109,7 +109,7 @@ pub(crate) const SETTLE_SAMPLES: u8 = 5;
 pub(crate) const OPERATORS: usize = 4;
 
 /// The order the chip computes a channel's operators in: S1, S3, S2, S4.
-const COMPUTE_ORDER: [usize; OPERATORS] = [0, 2, 1, 3];
+pub(crate) const COMPUTE_ORDER: [usize; OPERATORS] = [0, 2, 1, 3];
 
 /// Each operator's group of six slots, S1..S4: its place in
 /// [`COMPUTE_ORDER`].
@@ -117,7 +117,7 @@ const GROUP: [usize; OPERATORS] = [0, 2, 1, 3];
 
 /// How many slots after its source an operator must come to hear that
 /// source's output from the same sample.
-const PIPELINE_SLOTS: usize = 12;
+pub(crate) const PIPELINE_SLOTS: usize = 12;
 
 const S1: u8 = 1;
 const S2: u8 = 2;
@@ -126,7 +126,7 @@ const S4: u8 = 8;
 
 /// For each algorithm, each operator's modulators as a bit set (bit n is
 /// operator n), from the manual's Figure 2-3.
-const MODULATORS: [[u8; OPERATORS]; 8] = [
+pub(crate) const MODULATORS: [[u8; OPERATORS]; 8] = [
     // 0: S1 → S2 → S3 → S4.
     [0, S1, S2, S3],
     // 1: (S1 + S2) → S3 → S4.
@@ -146,7 +146,7 @@ const MODULATORS: [[u8; OPERATORS]; 8] = [
 ];
 
 /// For each algorithm, the carriers as a bit set, from Figure 2-3.
-const CARRIERS: [u8; 8] = [
+pub(crate) const CARRIERS: [u8; 8] = [
     S4,
     S4,
     S4,
@@ -165,7 +165,7 @@ pub(crate) const LEVEL_MAX: i32 = 255;
 
 /// The carriers' outputs cut to 9 bits and summed in compute order, clipped
 /// after each.
-fn mix(outputs: [i32; OPERATORS], carriers: u8) -> i32 {
+pub(crate) fn mix(outputs: [i32; OPERATORS], carriers: u8) -> i32 {
     COMPUTE_ORDER
         .into_iter()
         .filter(|&index| carriers & (1 << index) != 0)
@@ -175,7 +175,7 @@ fn mix(outputs: [i32; OPERATORS], carriers: u8) -> i32 {
 }
 
 /// The slot (0..24) the chip computes `operator` of `channel` in.
-fn slot(channel: usize, operator: usize) -> usize {
+pub(crate) fn slot(channel: usize, operator: usize) -> usize {
     GROUP[operator] * CHANNELS + channel
 }
 
@@ -188,7 +188,7 @@ pub(crate) fn key_delay(channel: usize, operator: usize) -> usize {
 
 /// Whether a target operator hears its source's output from this sample
 /// rather than the previous one.
-fn same_sample(source: usize, target: usize) -> bool {
+pub(crate) fn same_sample(source: usize, target: usize) -> bool {
     slot(0, target) >= slot(0, source) + PIPELINE_SLOTS
 }
 
@@ -320,7 +320,7 @@ impl Channel {
     }
 
     /// Rebuilds per-operator steady-state caches when a channel finishes settling.
-    fn refresh_settled_cache(&mut self) {
+    pub(crate) fn refresh_settled_cache(&mut self) {
         let mut ssg_mask = 0u8;
         let mut watch_mask = 0u8;
         for i in 0..OPERATORS {
@@ -683,9 +683,34 @@ impl Channel {
         self.panned.push(self.pan(level))
     }
 
+    /// Before a second write arrives mid-sample at `target_slot`, lock in any
+    /// earlier write from this sample for not-yet-executed operators that
+    /// already qualified under the previous `boundary_slot`.
+    pub(crate) fn commit_qualified_before_overwrite(&mut self, target_slot: u8) {
+        let old_skew = usize::from(self.boundary_slot);
+        let ch = self.index;
+        for (op_idx, op) in self.operators.iter_mut().enumerate() {
+            let op_slot = slot(ch, op_idx);
+            if op_slot >= usize::from(target_slot) {
+                op.take_up(|input| op_slot >= input.first_slot_index() + old_skew);
+            }
+        }
+        let target = usize::from(target_slot);
+        if target >= Input::Scale.first_slot_index() + old_skew {
+            self.previous_algorithm = self.algorithm;
+        }
+        if target >= Input::Pitch.first_slot_index() + old_skew {
+            self.previous_ams = self.ams;
+            self.previous_pms = self.pms;
+        }
+        if target >= Input::Control.first_slot_index() + old_skew {
+            self.previous_feedback = self.feedback;
+        }
+    }
+
     /// Sample the routing register when the signal reaches a pipeline
     /// stage. A slot past the end of this sample already sees the write.
-    fn algorithm_at(&self, slot: usize) -> usize {
+    pub(crate) fn algorithm_at(&self, slot: usize) -> usize {
         let cutoff = Input::Scale.first_slot_index() + usize::from(self.boundary_slot);
         usize::from(if slot >= cutoff {
             self.algorithm
@@ -708,7 +733,7 @@ impl Channel {
     }
 
     /// A level with this channel's pan bits as they stand.
-    fn pan(&self, level: i32) -> Panned {
+    pub(crate) fn pan(&self, level: i32) -> Panned {
         Panned {
             level,
             left: self.left,
@@ -733,7 +758,7 @@ impl Channel {
     }
 
     /// S1's feedback modulation input at a feedback depth.
-    fn feedback_input(&self, feedback: u8) -> i32 {
+    pub(crate) fn feedback_input(&self, feedback: u8) -> i32 {
         match feedback {
             0 => 0,
             feedback => (self.feedback_history[0] + self.feedback_history[1]) >> (9 - feedback),

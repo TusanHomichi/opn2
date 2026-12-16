@@ -59,9 +59,9 @@
 //! [`Opn2::clock_sample_i16`] scales that by 16, and
 //! [`Opn2::render_stereo_f32`] by 1/2048, so `i16 = f32 × 32768`.
 //!
-//! The two [`ChipVariant`]s differ only in the DAC:
+//! The [`ChipVariant`]s differ in the DAC and bus status mirroring:
 //!
-//! - The discrete YM2612 outputs each channel through a 9-bit
+//! - [`ChipVariant::Ym2612Discrete`] outputs each channel through a 9-bit
 //!   sign-magnitude ladder that adds a fixed step on the side of zero the
 //!   level is on: a signed level `L` sounds as `L + 4` when `L >= 0` and
 //!   `L - 3` when `L < 0`. That leaves a 7-step gap between -1 and 0, the
@@ -70,15 +70,22 @@
 //!   ladder's sign rail, `+4` or `-4` by the sign of `L`. The public
 //!   hardware notes describe this distortion, with scope captures, but give
 //!   no levels. These step sizes come from black-box measurement: a single
-//!   full-scale sine panned away leaks at ±4 steps, -47.9 dBFS.
-//! - The CMOS YM3438's output is linear: `L` on a panned side and 0 on a
-//!   muted one.
+//!   full-scale sine panned away leaks at ±4 steps, -47.9 dBFS. All four bus
+//!   ports mirror status on read.
+//! - [`ChipVariant::Ym3438Cmos`] (standalone CMOS) has a linear DAC (`L` on a
+//!   panned side and 0 on a muted one) and returns status only on port 0.
+//! - [`ChipVariant::Ym3438Asic`] (Mega Drive / Genesis Model 2 integrated
+//!   ASIC OPN2C) combines the linear CMOS DAC with 4-port status mirroring.
 //!
 //! # Timing
 //!
-//! The model runs a native sample at a time, and every register write lands
-//! between two samples: on a sample boundary, position 0 of the 24 operator
-//! slots. Black-box measurement timed writes at that position, on all six
+//! The model runs on a fast whole-sample path when writes land on sample
+//! boundaries (slot 0 of the 24 operator slots). When stepped via
+//! [`Opn2::advance_master_clocks`], register writes that land mid-sample
+//! (`current_slot() > 0`) lazily step the 24-slot TDM pipeline up to the
+//! exact 6-clock slot where each write lands, so even multiple writes to the
+//! same register within one 144-clock sample each take effect at their own
+//! slot. Black-box measurement timed writes on a boundary, on all six
 //! channels and every operator, to the first native sample they change, and
 //! the model keeps those latencies. On channel 1:
 //!
@@ -173,26 +180,28 @@
 //! its sample's update too, while one reaching a decay or sustain keeps it
 //! (see the `envelope` module).
 //!
-//! The slot rule is the skew of a write landing on a sample boundary. On the
-//! chip a write can also land mid-sample, at any of the 24 slots, and the
-//! operators computed before that slot miss it until the next sample. The
-//! model takes every write on a boundary, so that skew is not modeled. Nor
-//! is a second write on one boundary landing behind the first, except the
-//! measured `$A0` behind its `$A4` and `$28` behind `$50` (KS/AR) or a
-//! paired pitch write.
+//! When stepping with [`Opn2::advance_master_clocks`], writes landing at
+//! mid-sample slots `1..=23` advance the 24-slot TDM pipeline to the landing
+//! slot first, locking in earlier writes for any operator whose uptake
+//! boundary already qualified before applying the new write. Writes that
+//! land on the same boundary (`slot == 0`) with no intervening clocks fold
+//! into one boundary update, except the measured `$A0` behind its `$A4` and
+//! `$28` behind `$50` (KS/AR) or a paired pitch write.
 //!
-//! # Not modeled
+//! # Optional & unmodeled behaviors
 //!
-//! - Writes landing within a sample rather than on its boundary (above) and
-//!   the LSI test registers (`$21`, `$2C`).
 //! - Dropping data writes while busy and console analog low-pass filtering
 //!   are off by default; opt in with [`Opn2::with_drop_writes_while_busy`]
 //!   and [`Opn2::with_output_filter`].
-//!
-//! The model choices public documentation leaves open are listed where they
-//! are made. The main ones are the pipeline delays between operators (see
-//! the `channel` module) and the order of events within a sample (see
-//! [`Opn2::clock_native_sample`]).
+//! - Documented LSI test register modes on `$21` (bit 1 fast LFO clock,
+//!   bit 3 PG phase freeze, bit 5 EG test clamp, bits 6–7 serial slot output
+//!   readback via status) and `$2C` (bit 5 DAC override on all channels) are
+//!   modeled; undocumented factory-test pin bits remain no-ops.
+//! - The model choices public documentation leaves open are listed where they
+//!   are made—notably the intermediate vibrato table steps between zero and
+//!   full depth (`tables::PM_STEPS`), the pipeline delays between operators
+//!   (see the `channel` module), and the order of events within a sample
+//!   (see [`Opn2::clock_native_sample`]).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -213,6 +222,7 @@ mod phase;
 mod registers;
 mod resample;
 mod resample_sinc;
+mod slot;
 mod ssg;
 mod state;
 mod tables;
@@ -231,6 +241,7 @@ use filter::FilterState;
 use lfo::Lfo;
 use registers::SpecialPitches;
 use resample::Resampler;
+use slot::PartialSample;
 use tables::next_eg_counter;
 use timer::Timers;
 
@@ -371,6 +382,8 @@ pub(crate) struct Core {
     pub(crate) test_21: u8,
     /// Undocumented LSI DAC test register (`$2C`, bank 0).
     pub(crate) test_2c: u8,
+    /// Cold in-progress state when mid-sample writes trigger 24-slot execution.
+    pub(crate) partial: PartialSample,
 }
 
 impl Core {
@@ -394,6 +407,7 @@ impl Core {
             drop_writes_while_busy: false,
             test_21: 0,
             test_2c: 0,
+            partial: PartialSample::default(),
         }
     }
 
@@ -415,11 +429,14 @@ impl Core {
         if self.busy_clocks != 0 {
             self.busy_clocks = self.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
         }
+        if self.has_partial_sample() {
+            return self.finish_partial_sample();
+        }
         self.clock_native_sample_inner()
     }
 
     #[inline]
-    fn step_globals(&mut self) -> (bool, lfo::LfoOutput, Option<u16>) {
+    pub(crate) fn step_globals(&mut self) -> (bool, lfo::LfoOutput, Option<u16>) {
         let timer_a_overflow = self.timers.clock();
         let csm_key = timer_a_overflow && self.channel3_mode == MODE_CSM;
         let lfo = self.lfo.output();
@@ -504,6 +521,9 @@ impl Core {
     #[cold]
     #[inline(never)]
     fn clock_native_sample_test_mode(&mut self) -> [i32; 2] {
+        if self.test_21 & 0x40 != 0 {
+            return self.finish_partial_sample();
+        }
         let channels = self.clock_native_channels_inner();
         let mut output = [0; 2];
         for [left, right] in channels {
@@ -513,7 +533,7 @@ impl Core {
         output
     }
 
-    fn clock_native_batch(&mut self, out: &mut [[i32; 2]]) {
+    fn clock_native_batch(&mut self, mut out: &mut [[i32; 2]]) {
         if out.is_empty() {
             return;
         }
@@ -522,6 +542,10 @@ impl Core {
             self.busy_clocks = self
                 .busy_clocks
                 .saturating_sub(clocks.min(u64::from(u32::MAX)) as u32);
+        }
+        if self.has_partial_sample() {
+            out[0] = self.finish_partial_sample();
+            out = &mut out[1..];
         }
         if self.variant.is_discrete_dac() {
             for frame in out {
@@ -780,7 +804,19 @@ impl Opn2 {
     /// The status byte: bit 0 is timer A's flag, bit 1 is timer B's flag,
     /// and bit 7 is the busy flag (asserted for [`BUSY_MASTER_CLOCKS`]
     /// master clocks after a data write). Unused bits 6-2 read as 0.
+    ///
+    /// When LSI test register `$21` bit 6 is set, returns the low byte (bit 7
+    /// clear) or high byte (bit 7 set) of the latest 14-bit operator slot
+    /// output word instead.
     pub fn read_status(&self) -> u8 {
+        if self.core.test_21 & 0x40 != 0 {
+            let word = self.core.partial.last_slot_output as u16;
+            return if self.core.test_21 & 0x80 == 0 {
+                (word & 0xFF) as u8
+            } else {
+                ((word >> 8) & 0xFF) as u8
+            };
+        }
         let busy = if self.core.busy_clocks > 0 {
             STATUS_BUSY
         } else {
@@ -841,13 +877,42 @@ impl Opn2 {
     /// flag at master-clock resolution and calling `on_sample` with each
     /// native stereo sample produced whenever [`MASTER_CLOCKS_PER_SAMPLE`]
     /// (144) master clocks elapse.
+    ///
+    /// When register writes arrive mid-sample (`pending_master_clocks() >= 6`),
+    /// the chip steps the 24 individual 6-clock operator TDM slots up to the
+    /// exact landing slot before applying each write so multiple writes within
+    /// a single sample each take effect at their exact hardware slot.
     pub fn advance_master_clocks(&mut self, clocks: u32, mut on_sample: impl FnMut([i32; 2])) {
         self.core.busy_clocks = self.core.busy_clocks.saturating_sub(clocks);
         let total = u64::from(self.core.master_clock_remainder) + u64::from(clocks);
-        let samples = total / u64::from(MASTER_CLOCKS_PER_SAMPLE);
-        self.core.master_clock_remainder = (total % u64::from(MASTER_CLOCKS_PER_SAMPLE)) as u32;
+        let mut samples = total / u64::from(MASTER_CLOCKS_PER_SAMPLE);
+        let rem = (total % u64::from(MASTER_CLOCKS_PER_SAMPLE)) as u32;
+        self.core.master_clock_remainder = rem;
+
+        if samples == 0 {
+            if self.core.has_partial_sample()
+                || (self.core.test_21 & 0x40 != 0 && rem >= MASTER_CLOCKS_PER_SLOT)
+            {
+                let target = (rem / MASTER_CLOCKS_PER_SLOT) as u8;
+                if target > 0 {
+                    self.core.advance_slots_to(target);
+                }
+            }
+            return;
+        }
+
+        if self.core.has_partial_sample() {
+            on_sample(self.core.finish_partial_sample());
+            samples -= 1;
+        }
         for _ in 0..samples {
             on_sample(self.core.clock_native_sample_inner());
+        }
+        if self.core.test_21 & 0x40 != 0 && rem >= MASTER_CLOCKS_PER_SLOT {
+            let target = (rem / MASTER_CLOCKS_PER_SLOT) as u8;
+            if target > 0 {
+                self.core.advance_slots_to(target);
+            }
         }
     }
 
@@ -942,6 +1007,9 @@ impl Opn2 {
             .core
             .busy_clocks
             .saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+        if self.core.has_partial_sample() {
+            return self.core.finish_partial_sample_channels();
+        }
         self.core.clock_native_channels_inner()
     }
 
@@ -968,7 +1036,7 @@ impl Opn2 {
 
     /// Fills `out` with native 16-bit PCM stereo frames (`native × 16`),
     /// specializing the DAC loop once across the entire batch.
-    pub fn clock_samples_i16(&mut self, out: &mut [[i16; 2]]) {
+    pub fn clock_samples_i16(&mut self, mut out: &mut [[i16; 2]]) {
         if out.is_empty() {
             return;
         }
@@ -978,6 +1046,11 @@ impl Opn2 {
                 .core
                 .busy_clocks
                 .saturating_sub(clocks.min(u64::from(u32::MAX)) as u32);
+        }
+        if self.core.has_partial_sample() {
+            let [l, r] = self.core.finish_partial_sample();
+            out[0] = [(l * I16_SCALE) as i16, (r * I16_SCALE) as i16];
+            out = &mut out[1..];
         }
         if self.core.variant.is_discrete_dac() {
             for frame in out {
@@ -1013,12 +1086,18 @@ impl Opn2 {
                 if core.busy_clocks != 0 {
                     core.busy_clocks = core.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
                 }
+                if core.has_partial_sample() {
+                    return core.finish_partial_sample();
+                }
                 core.clock_native_sample_specialized::<true>()
             });
         } else {
             self.resampler.render(master, sample_rate_hz, out, || {
                 if core.busy_clocks != 0 {
                     core.busy_clocks = core.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+                }
+                if core.has_partial_sample() {
+                    return core.finish_partial_sample();
                 }
                 core.clock_native_sample_specialized::<false>()
             });
@@ -1261,6 +1340,55 @@ mod tests {
                 }
                 let got = fast.clock_native_sample();
                 let want = full.clock_native_sample();
+                assert_eq!(got, want, "block {block} sample {sample}");
+            }
+        }
+    }
+
+    #[test]
+    fn slot_by_slot_24_step_execution_matches_whole_sample_bit_for_bit() {
+        let mut whole = Opn2::new(ChipVariant::Ym2612Discrete);
+        let mut slotted = Opn2::new(ChipVariant::Ym2612Discrete);
+
+        let mut seed = 0xA11C_E501u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+
+        for block in 0..40 {
+            for _ in 0..10 {
+                let bank = (next() & 1) as u8;
+                let reg = match next() % 11 {
+                    0 => 0x22,
+                    1 => 0x24 + (next() % 4) as u8,
+                    2 => 0x28,
+                    3 => 0x2A + (next() & 1) as u8,
+                    4 => 0x30 + (next() % 16) as u8,
+                    5 => 0x40 + (next() % 16) as u8,
+                    6 => 0x50 + (next() % 16) as u8,
+                    7 => 0x60 + (next() % 16) as u8,
+                    8 => 0x70 + (next() % 16) as u8,
+                    9 => 0x80 + (next() % 16) as u8,
+                    _ => match next() % 4 {
+                        0 => 0x90 + (next() % 16) as u8,
+                        1 => 0xA0 + (next() % 15) as u8,
+                        2 => 0xB0 + (next() % 3) as u8,
+                        _ => 0xB4 + (next() % 3) as u8,
+                    },
+                };
+                let val = (next() & 0xFF) as u8;
+                whole.write_register(bank, reg, val);
+                slotted.write_register(bank, reg, val);
+            }
+            for sample in 0..40 {
+                let want = whole.clock_native_sample();
+                for s in 1..SLOTS_PER_SAMPLE {
+                    slotted.core.advance_slots_to(s);
+                }
+                let got = slotted.clock_native_sample();
                 assert_eq!(got, want, "block {block} sample {sample}");
             }
         }

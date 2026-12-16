@@ -6,8 +6,8 @@ All notable changes to `opn2` are documented in this file.
 
 ### Added
 - `ChipVariant::Ym3438Asic` for Mega Drive / Genesis Model 2 integrated ASIC OPN2C (linear CMOS 9-bit DAC with 4-port status mirroring).
-- Mid-sample 24-slot TDM register write skew via `advance_master_clocks`, plus `MASTER_CLOCKS_PER_SLOT`, `SLOTS_PER_SAMPLE`, and `current_slot()`.
-- Documented LSI test register modes for `$21` (bit 1 fast LFO clock, bit 3 PG phase freeze, bit 5 EG test clamp) and `$2C` (bit 5 DAC test override), with `test_register_21()` / `test_register_2c()` inspection and v3 save-state snapshots (`STATE_SIZE = 2322`).
+- Lazy-triggered true 24-slot intra-sample TDM execution engine (`src/slot.rs`) via `advance_master_clocks`, plus `MASTER_CLOCKS_PER_SLOT`, `SLOTS_PER_SAMPLE`, and `current_slot()`—executing multiple mid-sample writes (even to the same register within one 144-clock sample) at their exact 6-clock operator slot with zero fast-path overhead on boundary writes.
+- Documented LSI test register modes for `$21` (bit 1 fast LFO clock, bit 3 PG phase freeze, bit 5 EG test clamp, bits 6–7 serial slot output readback via `read_status()`/`read_port()`) and `$2C` (bit 5 DAC test override), with `test_register_21()` / `test_register_2c()` inspection and v4 save-state snapshots (`STATE_SIZE = 2505`, preserving mid-sample partial slot state).
 - Batch native synthesis APIs: `clock_native_samples` and `clock_samples_i16`.
 
 ### Performance & Efficiency

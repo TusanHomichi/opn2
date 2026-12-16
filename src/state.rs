@@ -11,7 +11,7 @@ use crate::channel::{Channel, OPERATORS, Panned, SETTLE_SAMPLES, key_delay};
 use crate::envelope::{Envelope, EnvelopeRegisters, Phase};
 use crate::filter::{FilterState, OutputFilter};
 use crate::key::{AttackWrite, Edges, KeyLine, KeyState, Written};
-use crate::lfo::Lfo;
+use crate::lfo::{Lfo, LfoOutput};
 use crate::operator::{
     ControlRegisters, OpCache, Operator, OperatorRegisters, RateLine, ScaleRegisters,
 };
@@ -19,16 +19,17 @@ use crate::phase::Pitch;
 use crate::registers::{PitchRegisters, SpecialPitches};
 use crate::resample::{ResampleMode, Resampler};
 use crate::resample_sinc::SINC_TAPS;
+use crate::slot::PartialSample;
 use crate::tables::{EG_COUNTER_MASK, MAX_ATTENUATION};
 use crate::timer::{Timer, Timers};
 use crate::timing::{CHANNEL_TIMING, Delay, MAX_FM_LATCH, MAX_KEY_DELAY, MAX_OUTPUT_DELAY};
-use crate::{Address, ChipVariant, Core, MASTER_CLOCKS_PER_SAMPLE, Opn2};
+use crate::{Address, CHANNELS, ChipVariant, Core, MASTER_CLOCKS_PER_SAMPLE, Opn2};
 
 const MAGIC: [u8; 4] = *b"OPN2";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 
 /// Exact byte length of a serialized [`Opn2`] snapshot.
-pub const STATE_SIZE: usize = 2322;
+pub const STATE_SIZE: usize = 2505;
 
 /// Error returned when saving to a wrong-sized slice or loading a corrupt
 /// snapshot.
@@ -687,6 +688,30 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
         w.f64(z);
     }
 
+    // Partial intra-sample 24-slot state: 183 bytes
+    let p = &core.partial;
+    w.u8(p.cursor);
+    w.bool(p.csm_key);
+    w.u8(p.lfo.am);
+    w.u8(p.lfo.pm_step);
+    w.bool(p.eg_counter_present);
+    w.u16(p.eg_counter);
+    for ch_cur in &p.current {
+        for &v in ch_cur {
+            w.i32(v);
+        }
+    }
+    for ch_heard in &p.heard {
+        for &pitch in ch_heard {
+            w.u16(pitch.fnum);
+            w.u8(pitch.block);
+        }
+    }
+    for &c in &p.carriers {
+        w.u8(c);
+    }
+    w.u16(p.last_slot_output as u16);
+
     debug_assert_eq!(w.pos, STATE_SIZE);
     Ok(())
 }
@@ -828,6 +853,60 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
     output_filter.z2 = z2;
     output_filter.recompute_coefficients();
 
+    let p_cursor = r.u8();
+    let p_csm_key = r.bool("partial.csm_key")?;
+    let p_lfo_am = r.u8();
+    let p_lfo_pm_step = r.u8();
+    let p_eg_present = r.bool("partial.eg_counter_present")?;
+    let p_eg_counter = r.u16();
+    if p_cursor >= crate::SLOTS_PER_SAMPLE
+        || p_lfo_am > 126
+        || p_lfo_pm_step > 31
+        || p_eg_counter > EG_COUNTER_MASK
+    {
+        return Err(StateError::InvalidData("partial slot state out of range"));
+    }
+    let mut p_current = [[0i32; OPERATORS]; CHANNELS];
+    for ch_cur in &mut p_current {
+        for v in ch_cur {
+            *v = r.i32();
+        }
+    }
+    let mut p_heard = [[Pitch::default(); OPERATORS]; CHANNELS];
+    for ch_heard in &mut p_heard {
+        for slot_pitch in ch_heard {
+            let fnum = r.u16();
+            let block = r.u8();
+            if fnum > 0x7FF || block > 7 {
+                return Err(StateError::InvalidData("partial heard pitch out of range"));
+            }
+            *slot_pitch = Pitch { fnum, block };
+        }
+    }
+    let mut p_carriers = [0u8; CHANNELS];
+    for c in &mut p_carriers {
+        let v = r.u8();
+        if v > 0x0F {
+            return Err(StateError::InvalidData("partial carriers out of range"));
+        }
+        *c = v;
+    }
+    let p_last_slot_output = r.u16() as i16;
+    let partial = PartialSample {
+        cursor: p_cursor,
+        csm_key: p_csm_key,
+        lfo: LfoOutput {
+            am: p_lfo_am,
+            pm_step: p_lfo_pm_step,
+        },
+        eg_counter_present: p_eg_present,
+        eg_counter: p_eg_counter,
+        current: p_current,
+        heard: p_heard,
+        carriers: p_carriers,
+        last_slot_output: p_last_slot_output,
+    };
+
     debug_assert_eq!(r.pos, STATE_SIZE);
     Ok(Opn2 {
         core: Core {
@@ -849,6 +928,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
             drop_writes_while_busy,
             test_21,
             test_2c,
+            partial,
         },
         resampler,
         output_filter,
