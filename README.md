@@ -66,7 +66,8 @@ resampler at the same phase. For real-time use, build with optimizations.
 | Master-clock stepping with busy flag | `advance_master_clocks(clocks, on_sample)` and `read_status()` |
 | Native stereo, 16-bit PCM, or per-channel output | `clock_native_sample()`, `clock_sample_i16()`, or `clock_native_channels()` |
 | Resampled stereo frames (`f32` or `i16`) | `render_stereo_f32(rate_hz, &mut frames)` or `render_stereo_i16(...)` |
-| Anti-aliased resampling | `with_resample_mode(ResampleMode::BandLimited)` |
+| Anti-aliased resampling & analog LPF | `with_resample_mode(ResampleMode::BandLimited)` and `with_output_filter(...)` |
+| Strict busy-write dropping | `with_drop_writes_while_busy(true)` |
 | Host channel muting and state inspection | `set_channel_muted(ch, muted)`, `channel_state(ch)`, `lfo_state()`, `timer_state()` |
 | Deterministic binary save states | `save_state()` / `save_state_into(&mut buf)` and `load_state(&buf)` |
 | A different master clock | `Opn2::new(variant).with_master_clock(hz)` |
@@ -83,9 +84,10 @@ in band-limited mode), so mixing direct and resampled calls on the same
 instance skips samples.
 
 The discrete DAC has a nonzero output at rest. Choose
-`ChipVariant::Ym3438Cmos` for a linear DAC with a zero baseline. The model
-omits within-sample bus skew, dropping writes while busy, LSI test registers
-and console-specific analog filtering.
+`ChipVariant::Ym3438Cmos` for a linear DAC with a zero baseline. Optional
+Mega Drive Model 1 and Model 2 analog low-pass filters (`OutputFilter`) and
+strict write-dropping while busy (`with_drop_writes_while_busy`) are off by
+default. The model omits within-sample bus skew and LSI test registers.
 
 This is an independent implementation derived from public documentation,
 published hardware research and black-box comparisons with Nuked OPN2.
