@@ -7,7 +7,7 @@
 
 use core::fmt;
 
-use crate::channel::{Channel, OPERATORS, Panned, key_delay};
+use crate::channel::{Channel, OPERATORS, Panned, SETTLE_SAMPLES, key_delay};
 use crate::envelope::{Envelope, EnvelopeRegisters, Phase};
 use crate::filter::{FilterState, OutputFilter};
 use crate::key::{AttackWrite, Edges, KeyLine, KeyState, Written};
@@ -20,7 +20,7 @@ use crate::resample_sinc::SINC_TAPS;
 use crate::tables::{EG_COUNTER_MASK, MAX_ATTENUATION};
 use crate::timer::{Timer, Timers};
 use crate::timing::{CHANNEL_TIMING, Delay, MAX_FM_LATCH, MAX_KEY_DELAY, MAX_OUTPUT_DELAY};
-use crate::{Address, ChipVariant, MASTER_CLOCKS_PER_SAMPLE, Opn2};
+use crate::{Address, ChipVariant, Core, MASTER_CLOCKS_PER_SAMPLE, Opn2};
 
 const MAGIC: [u8; 4] = *b"OPN2";
 const VERSION: u16 = 2;
@@ -566,6 +566,9 @@ fn read_channel(r: &mut Reader<'_>, index: usize) -> Result<Channel, StateError>
         previous,
         latch: Delay::<i32, MAX_FM_LATCH>::from_held(timing.fm_latch, latch_held),
         panned: Delay::<Panned, MAX_OUTPUT_DELAY>::from_held(timing.output_delay, [panned_slot]),
+        settle_remaining: SETTLE_SAMPLES,
+        cached_pm_step: u8::MAX,
+        cached_inc: [0; OPERATORS],
     })
 }
 
@@ -602,40 +605,41 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
     let mut w = Writer::new(out);
     w.bytes(&MAGIC);
     w.u16(VERSION);
-    let variant_tag = match chip.variant {
+    let core = &chip.core;
+    let variant_tag = match core.variant {
         ChipVariant::Ym2612Discrete => 0,
         ChipVariant::Ym3438Cmos => 1,
     };
     w.u8(variant_tag);
     w.u8(0);
 
-    w.u32(chip.master_clock_hz);
-    w.u8(chip.channel3_mode);
-    w.bool(chip.dac_enabled);
-    w.u8(chip.dac_sample);
-    w.u8(chip.address.bank);
-    w.u8(chip.address.register);
-    w.u32(chip.busy_clocks);
-    w.u32(chip.master_clock_remainder);
-    w.u8(chip.eg_divider);
-    w.u16(chip.eg_counter);
-    w.u8(chip.channel_mute_mask);
-    w.bool(chip.drop_writes_while_busy);
+    w.u32(core.master_clock_hz);
+    w.u8(core.channel3_mode);
+    w.bool(core.dac_enabled);
+    w.u8(core.dac_sample);
+    w.u8(core.address.bank);
+    w.u8(core.address.register);
+    w.u32(core.busy_clocks);
+    w.u32(core.master_clock_remainder);
+    w.u8(core.eg_divider);
+    w.u16(core.eg_counter);
+    w.u8(core.channel_mute_mask);
+    w.bool(core.drop_writes_while_busy);
 
-    w.bool(chip.lfo.enabled);
-    w.u8(chip.lfo.frequency);
-    w.u8(chip.lfo.divider);
-    w.u8(chip.lfo.counter);
+    w.bool(core.lfo.enabled);
+    w.u8(core.lfo.frequency);
+    w.u8(core.lfo.divider);
+    w.u8(core.lfo.counter);
 
-    write_timer(&mut w, chip.timers.a);
-    write_timer(&mut w, chip.timers.b);
-    w.u8(chip.timers.b_prescaler);
-    w.u8(chip.timers.flags);
+    write_timer(&mut w, core.timers.a);
+    write_timer(&mut w, core.timers.b);
+    w.u8(core.timers.b_prescaler);
+    w.u8(core.timers.flags);
 
-    for &pr in &chip.special.0 {
+    for &pr in &core.special.0 {
         write_pitch_registers(&mut w, pr);
     }
-    for ch in &chip.channels {
+    for ch in &core.channels {
         write_channel(&mut w, ch);
     }
 
@@ -646,7 +650,7 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
     w.u8(mode_tag);
     w.u32(chip.resampler.rate_hz);
     w.u64(chip.resampler.fraction);
-    for &[left, right] in &chip.resampler.history {
+    for [left, right] in chip.resampler.ordered_history() {
         w.i32(left);
         w.i32(right);
     }
@@ -657,6 +661,7 @@ pub(crate) fn save_into(chip: &Opn2, out: &mut [u8]) -> Result<(), StateError> {
         OutputFilter::MegaDriveModel1Va3 => (2, 0),
         OutputFilter::MegaDriveModel2 => (3, 0),
         OutputFilter::LowPass { cutoff_hz } => (4, cutoff_hz),
+        OutputFilter::DcBlock => (5, 0),
     };
     w.u8(filter_tag);
     w.u32(filter_cutoff);
@@ -782,12 +787,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
     for slot in &mut history {
         *slot = [r.i32(), r.i32()];
     }
-    let resampler = Resampler {
-        mode,
-        rate_hz,
-        history,
-        fraction,
-    };
+    let resampler = Resampler::from_state(mode, rate_hz, fraction, history);
 
     let filter_tag = r.u8();
     let filter_cutoff = r.u32();
@@ -799,6 +799,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
         4 => OutputFilter::LowPass {
             cutoff_hz: filter_cutoff,
         },
+        5 => OutputFilter::DcBlock,
         _ => return Err(StateError::InvalidData("output filter kind")),
     };
     let filter_rate = r.u32();
@@ -812,22 +813,24 @@ pub(crate) fn load(data: &[u8]) -> Result<Opn2, StateError> {
 
     debug_assert_eq!(r.pos, STATE_SIZE);
     Ok(Opn2 {
-        variant,
-        master_clock_hz,
-        channels,
-        special,
-        channel3_mode,
-        lfo,
-        timers,
-        dac_enabled,
-        dac_sample,
-        address: Address { bank, register },
-        busy_clocks,
-        master_clock_remainder,
-        eg_divider,
-        eg_counter,
-        channel_mute_mask,
-        drop_writes_while_busy,
+        core: Core {
+            variant,
+            master_clock_hz,
+            channels,
+            special,
+            channel3_mode,
+            lfo,
+            timers,
+            dac_enabled,
+            dac_sample,
+            address: Address { bank, register },
+            busy_clocks,
+            master_clock_remainder,
+            eg_divider,
+            eg_counter,
+            channel_mute_mask,
+            drop_writes_while_busy,
+        },
         resampler,
         output_filter,
     })

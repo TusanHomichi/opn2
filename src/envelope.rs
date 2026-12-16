@@ -139,6 +139,7 @@ pub(crate) struct EnvelopeRegisters {
 impl EnvelopeRegisters {
     /// SL as the five-bit level decay hands over to sustain at: the
     /// attenuation's top five bits. SL 15 is 31, the bottom band.
+    #[inline]
     pub(crate) fn sustain_band(&self) -> u16 {
         match self.sustain_level & 15 {
             15 => MAX_ATTENUATION >> SUSTAIN_BAND_SHIFT,
@@ -147,6 +148,7 @@ impl EnvelopeRegisters {
     }
 
     /// The effective 6-bit rate for a phase at a key code.
+    #[inline]
     pub(crate) fn rate(&self, phase: Phase, key_code: u8) -> u8 {
         let base = match phase {
             Phase::Attack => self.attack_rate & 31,
@@ -294,7 +296,49 @@ impl Envelope {
         self.attenuation = (self.attenuation + step).min(MAX_ATTENUATION);
     }
 
+    /// Fast-path steady-state envelope step with no key edges and SSG-EG off.
+    #[inline]
+    pub(crate) fn clock_settled_no_ssg(
+        &mut self,
+        registers: &EnvelopeRegisters,
+        key_code: u8,
+        eg_counter: Option<u16>,
+    ) {
+        if self.phase != Phase::Attack {
+            if self.attenuation >= SILENCE_BAND {
+                self.attenuation = MAX_ATTENUATION;
+                if self.phase != Phase::Decay {
+                    return;
+                }
+            }
+            if self.phase == Phase::Decay
+                && self.attenuation >> SUSTAIN_COMPARE_SHIFT == registers.sustain_band() << 1
+            {
+                self.phase = Phase::Sustain;
+                return;
+            }
+            if let Some(counter) = eg_counter {
+                let rate = registers.rate(self.phase, key_code);
+                let step = eg_increment(rate, counter);
+                if step != 0 {
+                    self.attenuation = (self.attenuation + u16::from(step)).min(MAX_ATTENUATION);
+                }
+            }
+        } else if self.attenuation == 0 {
+            self.phase = Phase::Decay;
+        } else if let Some(counter) = eg_counter {
+            let rate = registers.rate(Phase::Attack, key_code);
+            if rate < INSTANT_ATTACK {
+                let step = eg_increment(rate, counter);
+                if step != 0 {
+                    self.attenuation = attack_step(self.attenuation, step);
+                }
+            }
+        }
+    }
+
     /// The attenuation this envelope feeds the operator, before TL and AM.
+    #[inline]
     pub(crate) fn output(&self, registers: &EnvelopeRegisters) -> u16 {
         if crate::ssg::output_inverted(self, registers) {
             crate::ssg::invert(self.attenuation)
@@ -307,6 +351,7 @@ impl Envelope {
 /// One attack update's attenuation from `attenuation` with the rate's
 /// `step`: `att += (!att * inc) >> 4`, which takes
 /// `ceil((att + 1) * inc / 16)` off and ends at 0, full level.
+#[inline]
 fn attack_step(attenuation: u16, step: u8) -> u16 {
     let fall = ((attenuation + 1) * u16::from(step)).div_ceil(16);
     attenuation.saturating_sub(fall)
@@ -315,6 +360,7 @@ fn attack_step(attenuation: u16, step: u8) -> u16 {
 /// The full attenuation an operator's output is scaled by: the envelope,
 /// then `TL << 3`, then the channel's AM if the operator takes it, capped at
 /// 0x3FF.
+#[inline]
 pub(crate) fn total_attenuation(envelope: u16, total_level: u8, am_enabled: bool, am: u16) -> u16 {
     let total_level = u16::from(total_level & 0x7F) << 3;
     let am = if am_enabled { am } else { 0 };

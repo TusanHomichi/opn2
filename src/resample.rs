@@ -23,6 +23,9 @@ use crate::resample_sinc::{SINC_PHASES, SINC_TABLE, SINC_TAPS};
 
 /// Full scale of the native output: a sum of six 9-bit channel levels.
 pub(crate) const NATIVE_FULL_SCALE: f64 = 2048.0;
+const INV_NATIVE_FULL_SCALE_F64: f64 = 1.0 / NATIVE_FULL_SCALE;
+const INV_NATIVE_FULL_SCALE_F32: f32 = 1.0 / 2048.0;
+const SINC_MASK: usize = SINC_TAPS - 1;
 
 /// Resampling filter used by [`crate::Opn2::render_stereo_f32`] and
 /// [`crate::Opn2::render_stereo_i16`].
@@ -37,17 +40,22 @@ pub enum ResampleMode {
 }
 
 /// The resampler's filter mode, fractional position, and native sample window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Resampler {
     pub(crate) mode: ResampleMode,
     /// The host rate the fraction is counted for, or 0 before the first
     /// render.
     pub(crate) rate_hz: u32,
-    /// Sliding window of native samples.
-    /// - In `Linear` mode: `history[0]` is `previous`, `history[1]` is `next`.
-    /// - In `BandLimited` mode: all `SINC_TAPS` entries hold the FIR window,
-    ///   centered between indices 15 and 16.
-    pub(crate) history: [[i32; 2]; SINC_TAPS],
+    /// Ring-buffer cursor (0..SINC_TAPS) pointing at the oldest sample in
+    /// `BandLimited` mode; always 0 in `Linear` mode.
+    head: usize,
+    /// Native sample window (ring-indexed in `BandLimited`, `[prev, next]` in
+    /// `Linear`) kept exact for state snapshots and linear interpolation.
+    history: [[i32; 2]; SINC_TAPS],
+    /// Doubled SoA `f32` ring buffers for branch-free, vectorizable 32-tap
+    /// sinc convolution without `memmove`.
+    ring_l: [f32; SINC_TAPS * 2],
+    ring_r: [f32; SINC_TAPS * 2],
     /// The position past the current sample, in units of `1 / (144 × rate_hz)`
     /// native samples.
     pub(crate) fraction: u64,
@@ -65,8 +73,50 @@ impl Resampler {
         Resampler {
             mode,
             rate_hz: 0,
+            head: 0,
             history: [[0; 2]; SINC_TAPS],
+            ring_l: [0.0; SINC_TAPS * 2],
+            ring_r: [0.0; SINC_TAPS * 2],
             fraction: 0,
+        }
+    }
+
+    /// Reconstructs a resampler from a serialized snapshot's ordered history.
+    pub(crate) fn from_state(
+        mode: ResampleMode,
+        rate_hz: u32,
+        fraction: u64,
+        history: [[i32; 2]; SINC_TAPS],
+    ) -> Self {
+        let mut ring_l = [0.0_f32; SINC_TAPS * 2];
+        let mut ring_r = [0.0_f32; SINC_TAPS * 2];
+        for (i, &[l, r]) in history.iter().enumerate() {
+            let lf = l as f32;
+            let rf = r as f32;
+            ring_l[i] = lf;
+            ring_l[i + SINC_TAPS] = lf;
+            ring_r[i] = rf;
+            ring_r[i + SINC_TAPS] = rf;
+        }
+        Resampler {
+            mode,
+            rate_hz,
+            head: 0,
+            history,
+            ring_l,
+            ring_r,
+            fraction,
+        }
+    }
+
+    /// Returns the history window in chronological (oldest-first) order for
+    /// state snapshots.
+    pub(crate) fn ordered_history(&self) -> [[i32; 2]; SINC_TAPS] {
+        match self.mode {
+            ResampleMode::Linear => self.history,
+            ResampleMode::BandLimited => {
+                core::array::from_fn(|i| self.history[(self.head + i) & SINC_MASK])
+            }
         }
     }
 
@@ -81,9 +131,58 @@ impl Resampler {
     ) {
         self.prepare(rate_hz, &mut native);
         let denominator = denominator_for(rate_hz);
-        for frame in out {
-            *frame = self.sample(denominator);
-            self.step(master_clock_hz, denominator, &mut native);
+        let inv_denom = 1.0 / denominator as f64;
+        match self.mode {
+            ResampleMode::Linear => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    *frame = self.interpolate_linear(position);
+                    self.step_linear(master_clock_hz, denominator, &mut native);
+                }
+            }
+            ResampleMode::BandLimited => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    *frame = self.interpolate_sinc(position);
+                    self.step_sinc(master_clock_hz, denominator, &mut native);
+                }
+            }
+        }
+    }
+
+    /// Adds `gain`-scaled resampled `f32` frames (post-processed by `post`)
+    /// into `out`.
+    pub(crate) fn mix_f32(
+        &mut self,
+        master_clock_hz: u32,
+        rate_hz: u32,
+        gain: f32,
+        out: &mut [[f32; 2]],
+        mut native: impl FnMut() -> [i32; 2],
+        mut post: impl FnMut([f32; 2]) -> [f32; 2],
+    ) {
+        self.prepare(rate_hz, &mut native);
+        let denominator = denominator_for(rate_hz);
+        let inv_denom = 1.0 / denominator as f64;
+        match self.mode {
+            ResampleMode::Linear => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    let [l, r] = post(self.interpolate_linear(position));
+                    frame[0] += l * gain;
+                    frame[1] += r * gain;
+                    self.step_linear(master_clock_hz, denominator, &mut native);
+                }
+            }
+            ResampleMode::BandLimited => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    let [l, r] = post(self.interpolate_sinc(position));
+                    frame[0] += l * gain;
+                    frame[1] += r * gain;
+                    self.step_sinc(master_clock_hz, denominator, &mut native);
+                }
+            }
         }
     }
 
@@ -100,10 +199,59 @@ impl Resampler {
     ) {
         self.prepare(rate_hz, &mut native);
         let denominator = denominator_for(rate_hz);
-        for frame in out {
-            let [left, right] = post(self.sample(denominator));
-            *frame = [f32_to_i16(left), f32_to_i16(right)];
-            self.step(master_clock_hz, denominator, &mut native);
+        let inv_denom = 1.0 / denominator as f64;
+        match self.mode {
+            ResampleMode::Linear => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    let [left, right] = post(self.interpolate_linear(position));
+                    *frame = [f32_to_i16(left), f32_to_i16(right)];
+                    self.step_linear(master_clock_hz, denominator, &mut native);
+                }
+            }
+            ResampleMode::BandLimited => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    let [left, right] = post(self.interpolate_sinc(position));
+                    *frame = [f32_to_i16(left), f32_to_i16(right)];
+                    self.step_sinc(master_clock_hz, denominator, &mut native);
+                }
+            }
+        }
+    }
+
+    /// Saturatingly adds `gain`-scaled 16-bit PCM frames into `out`.
+    pub(crate) fn mix_i16(
+        &mut self,
+        master_clock_hz: u32,
+        rate_hz: u32,
+        gain: f32,
+        out: &mut [[i16; 2]],
+        mut native: impl FnMut() -> [i32; 2],
+        mut post: impl FnMut([f32; 2]) -> [f32; 2],
+    ) {
+        self.prepare(rate_hz, &mut native);
+        let denominator = denominator_for(rate_hz);
+        let inv_denom = 1.0 / denominator as f64;
+        match self.mode {
+            ResampleMode::Linear => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    let [left, right] = post(self.interpolate_linear(position));
+                    frame[0] = frame[0].saturating_add(f32_to_i16(left * gain));
+                    frame[1] = frame[1].saturating_add(f32_to_i16(right * gain));
+                    self.step_linear(master_clock_hz, denominator, &mut native);
+                }
+            }
+            ResampleMode::BandLimited => {
+                for frame in out {
+                    let position = self.fraction as f64 * inv_denom;
+                    let [left, right] = post(self.interpolate_sinc(position));
+                    frame[0] = frame[0].saturating_add(f32_to_i16(left * gain));
+                    frame[1] = frame[1].saturating_add(f32_to_i16(right * gain));
+                    self.step_sinc(master_clock_hz, denominator, &mut native);
+                }
+            }
         }
     }
 
@@ -111,7 +259,10 @@ impl Resampler {
         assert!(rate_hz > 0, "the output sample rate must be positive");
         let denominator = denominator_for(rate_hz);
         if self.rate_hz == 0 {
+            self.head = 0;
             self.history = [[0; 2]; SINC_TAPS];
+            self.ring_l = [0.0; SINC_TAPS * 2];
+            self.ring_r = [0.0; SINC_TAPS * 2];
             match self.mode {
                 ResampleMode::Linear => {
                     self.history[0] = native();
@@ -122,11 +273,12 @@ impl Resampler {
                     // native samples so output starts immediately at sample 0
                     // (centered at index 15).
                     let first = native();
-                    for slot in &mut self.history[..SINC_TAPS / 2] {
-                        *slot = first;
+                    for i in 0..SINC_TAPS / 2 {
+                        self.set_tap(i, first);
                     }
-                    for slot in &mut self.history[SINC_TAPS / 2..] {
-                        *slot = native();
+                    for i in SINC_TAPS / 2..SINC_TAPS {
+                        let sample = native();
+                        self.set_tap(i, sample);
                     }
                 }
             }
@@ -139,7 +291,19 @@ impl Resampler {
         self.rate_hz = rate_hz;
     }
 
-    fn step(
+    #[inline]
+    fn set_tap(&mut self, index: usize, sample: [i32; 2]) {
+        self.history[index] = sample;
+        let l = sample[0] as f32;
+        let r = sample[1] as f32;
+        self.ring_l[index] = l;
+        self.ring_l[index + SINC_TAPS] = l;
+        self.ring_r[index] = r;
+        self.ring_r[index + SINC_TAPS] = r;
+    }
+
+    #[inline]
+    fn step_linear(
         &mut self,
         master_clock_hz: u32,
         denominator: u64,
@@ -148,56 +312,63 @@ impl Resampler {
         self.fraction += u64::from(master_clock_hz);
         while self.fraction >= denominator {
             self.fraction -= denominator;
-            match self.mode {
-                ResampleMode::Linear => {
-                    self.history[0] = self.history[1];
-                    self.history[1] = native();
-                }
-                ResampleMode::BandLimited => {
-                    self.history.copy_within(1.., 0);
-                    self.history[SINC_TAPS - 1] = native();
-                }
-            }
+            self.history[0] = self.history[1];
+            self.history[1] = native();
         }
     }
 
-    fn sample(&self, denominator: u64) -> [f32; 2] {
-        let position = self.fraction as f64 / denominator as f64;
-        match self.mode {
-            ResampleMode::Linear => self.interpolate_linear(position),
-            ResampleMode::BandLimited => self.interpolate_sinc(position),
+    #[inline]
+    fn step_sinc(
+        &mut self,
+        master_clock_hz: u32,
+        denominator: u64,
+        native: &mut impl FnMut() -> [i32; 2],
+    ) {
+        self.fraction += u64::from(master_clock_hz);
+        while self.fraction >= denominator {
+            self.fraction -= denominator;
+            let sample = native();
+            let pos = self.head;
+            self.set_tap(pos, sample);
+            self.head = (pos + 1) & SINC_MASK;
         }
     }
 
+    #[inline]
     fn interpolate_linear(&self, position: f64) -> [f32; 2] {
-        let mut frame = [0.0; 2];
-        for (side, value) in frame.iter_mut().enumerate() {
-            let from = f64::from(self.history[0][side]);
-            let to = f64::from(self.history[1][side]);
-            *value = ((from + (to - from) * position) / NATIVE_FULL_SCALE) as f32;
-        }
-        frame
+        let from_l = f64::from(self.history[0][0]);
+        let to_l = f64::from(self.history[1][0]);
+        let from_r = f64::from(self.history[0][1]);
+        let to_r = f64::from(self.history[1][1]);
+        [
+            ((from_l + (to_l - from_l) * position) * INV_NATIVE_FULL_SCALE_F64) as f32,
+            ((from_r + (to_r - from_r) * position) * INV_NATIVE_FULL_SCALE_F64) as f32,
+        ]
     }
 
+    #[inline]
     fn interpolate_sinc(&self, position: f64) -> [f32; 2] {
         let scaled = position * SINC_PHASES as f64;
         let index = (scaled as usize).min(SINC_PHASES - 1);
-        let alpha = scaled - index as f64;
+        let alpha = (scaled - index as f64) as f32;
         let row0 = &SINC_TABLE[index];
         let row1 = &SINC_TABLE[index + 1];
 
-        let mut left = 0.0_f64;
-        let mut right = 0.0_f64;
+        let start = self.head;
+        let ring_l = &self.ring_l[start..start + SINC_TAPS];
+        let ring_r = &self.ring_r[start..start + SINC_TAPS];
+
+        let mut left = 0.0_f32;
+        let mut right = 0.0_f32;
         for tap in 0..SINC_TAPS {
-            let c0 = f64::from(row0[tap]);
-            let c1 = f64::from(row1[tap]);
-            let weight = c0 + (c1 - c0) * alpha;
-            left += f64::from(self.history[tap][0]) * weight;
-            right += f64::from(self.history[tap][1]) * weight;
+            let c0 = row0[tap];
+            let weight = c0 + (row1[tap] - c0) * alpha;
+            left += ring_l[tap] * weight;
+            right += ring_r[tap] * weight;
         }
         [
-            (left / NATIVE_FULL_SCALE) as f32,
-            (right / NATIVE_FULL_SCALE) as f32,
+            left * INV_NATIVE_FULL_SCALE_F32,
+            right * INV_NATIVE_FULL_SCALE_F32,
         ]
     }
 }

@@ -94,12 +94,16 @@
 //! then hold the panned level a sample more (see [`crate::timing`]).
 
 use crate::CHANNELS;
-use crate::key::KeyLine;
+use crate::key::{KeyLine, KeyState};
 use crate::lfo::{LfoOutput, am_attenuation, vibrato};
 use crate::operator::Operator;
 use crate::phase::Pitch;
 use crate::registers::PitchRegisters;
 use crate::timing::{CHANNEL_TIMING, Delay, Input, MAX_FM_LATCH, MAX_OUTPUT_DELAY};
+
+/// Samples after any register write or CSM trigger before a channel's write
+/// latency pipelines are guaranteed fully drained and settled.
+pub(crate) const SETTLE_SAMPLES: u8 = 5;
 
 /// The four operators, indexed S1..S4.
 pub(crate) const OPERATORS: usize = 4;
@@ -239,6 +243,15 @@ pub(crate) struct Channel {
     /// The panned level on its way to the DAC, holding a silent level with
     /// the power-on pan bits from power-on.
     pub(crate) panned: Delay<Panned, MAX_OUTPUT_DELAY>,
+    /// Samples remaining until all write-latency pipelines are guaranteed
+    /// settled (0 enables the steady-state fast path; cache-only, not part of
+    /// hardware state).
+    pub(crate) settle_remaining: u8,
+    /// `lfo.pm_step` for which `cached_inc` was computed (`u8::MAX` when
+    /// invalidated; cache-only).
+    pub(crate) cached_pm_step: u8,
+    /// Precomputed 20-bit phase increments for settled operators.
+    pub(crate) cached_inc: [u32; OPERATORS],
 }
 
 /// `$B4` as reset leaves it: every register clears except the pan bits,
@@ -279,16 +292,34 @@ impl Channel {
             previous: [0; OPERATORS],
             latch: Delay::new(timing.fm_latch),
             panned: Delay::new(timing.output_delay),
+            settle_remaining: SETTLE_SAMPLES,
+            cached_pm_step: u8::MAX,
+            cached_inc: [0; OPERATORS],
         };
         channel.write_output(RESET_OUTPUT);
         channel.panned = Delay::filled(timing.output_delay, channel.pan(0));
         channel
     }
 
+    /// Marks this channel's write-latency pipelines as active after any
+    /// register change affecting it.
+    #[inline]
+    pub(crate) fn mark_unsettled(&mut self) {
+        self.settle_remaining = SETTLE_SAMPLES;
+        self.cached_pm_step = u8::MAX;
+    }
+
+    /// Whether every write-latency pipeline on this channel has drained.
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settle_remaining == 0
+    }
+
     /// `$B0`: feedback (bits 5-3) and algorithm (bits 2-0).
     pub(crate) fn write_algorithm(&mut self, value: u8) {
         self.feedback = (value >> 3) & 7;
         self.algorithm = value & 7;
+        self.mark_unsettled();
     }
 
     /// `$28`'s slot bits for this channel: bits 4-7 key S1-S4. An operator
@@ -307,6 +338,7 @@ impl Channel {
                 (delay < 1 + pitch.input().delay(slot)).then_some(pitch.pitch().key_code());
             line.write(value & (0x10 << index) != 0, attack, key_code);
         }
+        self.mark_unsettled();
     }
 
     /// Each operator's `$28` bit as last written.
@@ -321,6 +353,7 @@ impl Channel {
         self.right = value & 0x40 != 0;
         self.ams = (value >> 4) & 3;
         self.pms = value & 7;
+        self.mark_unsettled();
     }
 
     /// Runs one native sample with each operator's pitch registers, and
@@ -329,6 +362,7 @@ impl Channel {
     /// panned, and held a sample more on channels 2 and 6. `extra_key` keys
     /// every operator on for this sample in addition to `$28`; CSM mode uses
     /// it.
+    #[inline(never)]
     pub(crate) fn clock(
         &mut self,
         pitches: [PitchRegisters; OPERATORS],
@@ -416,7 +450,117 @@ impl Channel {
         self.previous_pms = self.pms;
         self.previous_extra_key = extra_key;
         self.pitch.end_boundary();
+        if extra_key
+            || self
+                .operators
+                .iter()
+                .any(|op| op.key == KeyState::PendingRelease)
+        {
+            self.settle_remaining = self.settle_remaining.max(2);
+        } else {
+            self.settle_remaining = self.settle_remaining.saturating_sub(1);
+        }
+        self.cached_pm_step = u8::MAX;
         let computed = mix(current, carriers);
+        let level = self.latch.push(computed);
+        self.panned.push(self.pan(level))
+    }
+
+    /// Steady-state fast path when all write-latency pipelines have drained
+    /// and no CSM key trigger is active. Bit-for-bit identical to [`Self::clock`].
+    #[inline]
+    pub(crate) fn clock_settled(&mut self, lfo: LfoOutput, eg_counter: Option<u16>) -> Panned {
+        for index in 0..OPERATORS {
+            self.operators[index]
+                .clock_envelope_settled(self.envelope_key_codes[index], eg_counter);
+        }
+
+        let am = am_attenuation(lfo, self.ams);
+        let [p0, p1, _, _] = self.previous;
+        let fb = self.feedback_input(self.feedback);
+        let c0 = self.operators[0].output_settled(fb, am);
+
+        #[inline]
+        fn clip_add(sum: i32, out: i32) -> i32 {
+            (sum + (out >> CARRIER_SHIFT)).clamp(LEVEL_MIN, LEVEL_MAX)
+        }
+
+        let (c1, c2, c3, computed) = match self.algorithm {
+            0 => {
+                let c2 = self.operators[2].output_settled(p1, am);
+                let c1 = self.operators[1].output_settled(c0, am);
+                let c3 = self.operators[3].output_settled(c2, am);
+                (c1, c2, c3, clip_add(0, c3))
+            }
+            1 => {
+                let c2 = self.operators[2].output_settled(p0 + p1, am);
+                let c1 = self.operators[1].output_settled(0, am);
+                let c3 = self.operators[3].output_settled(c2, am);
+                (c1, c2, c3, clip_add(0, c3))
+            }
+            2 => {
+                let c2 = self.operators[2].output_settled(p1, am);
+                let c1 = self.operators[1].output_settled(0, am);
+                let c3 = self.operators[3].output_settled(c0 + c2, am);
+                (c1, c2, c3, clip_add(0, c3))
+            }
+            3 => {
+                let c2 = self.operators[2].output_settled(0, am);
+                let c1 = self.operators[1].output_settled(c0, am);
+                let c3 = self.operators[3].output_settled(p1 + c2, am);
+                (c1, c2, c3, clip_add(0, c3))
+            }
+            4 => {
+                let c2 = self.operators[2].output_settled(0, am);
+                let c1 = self.operators[1].output_settled(c0, am);
+                let c3 = self.operators[3].output_settled(c2, am);
+                (c1, c2, c3, clip_add(clip_add(0, c1), c3))
+            }
+            5 => {
+                let c2 = self.operators[2].output_settled(p0, am);
+                let c1 = self.operators[1].output_settled(c0, am);
+                let c3 = self.operators[3].output_settled(c0, am);
+                let sum = clip_add(clip_add(clip_add(0, c2), c1), c3);
+                (c1, c2, c3, sum)
+            }
+            6 => {
+                let c2 = self.operators[2].output_settled(0, am);
+                let c1 = self.operators[1].output_settled(c0, am);
+                let c3 = self.operators[3].output_settled(0, am);
+                let sum = clip_add(clip_add(clip_add(0, c2), c1), c3);
+                (c1, c2, c3, sum)
+            }
+            _ => {
+                let c2 = self.operators[2].output_settled(0, am);
+                let c1 = self.operators[1].output_settled(0, am);
+                let c3 = self.operators[3].output_settled(0, am);
+                let sum = clip_add(clip_add(clip_add(clip_add(0, c0), c2), c1), c3);
+                (c1, c2, c3, sum)
+            }
+        };
+
+        self.feedback_history = [c0, self.feedback_history[0]];
+        self.previous = [c0, c1, c2, c3];
+
+        let pm_key = if self.pms == 0 { 0 } else { lfo.pm_step };
+        if self.cached_pm_step != pm_key {
+            self.cached_pm_step = pm_key;
+            for i in 0..OPERATORS {
+                let pitch = self.previous_pitches[i];
+                let vib = if self.pms == 0 {
+                    0
+                } else {
+                    vibrato(pitch.fnum, self.pms, pm_key)
+                };
+                let scale = &self.operators[i].registers.scale;
+                self.cached_inc[i] =
+                    crate::phase::increment(pitch, vib, scale.detune, scale.multiple);
+            }
+        }
+        for i in 0..OPERATORS {
+            self.operators[i].advance_by(self.cached_inc[i]);
+        }
+
         let level = self.latch.push(computed);
         self.panned.push(self.pan(level))
     }

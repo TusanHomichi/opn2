@@ -9,7 +9,7 @@
 //! ```sh
 //! cargo run --release --example vgm -- input.vgm output.wav \
 //!     [--ym2612|--ym3438] [--linear|--band-limited] \
-//!     [--filter none|md1|md1-va3|md2] [--rate 48000] \
+//!     [--filter none|md1|md1-va3|md2|dc-block|lp:<hz>] [--rate 48000] \
 //!     [--loops 1] [--fade 0] [--mute 0]
 //! ```
 
@@ -431,6 +431,7 @@ fn parse_filter(spec: &str) -> Result<OutputFilter, io::Error> {
         "md1" => Ok(OutputFilter::MegaDriveModel1),
         "md1-va3" => Ok(OutputFilter::MegaDriveModel1Va3),
         "md2" => Ok(OutputFilter::MegaDriveModel2),
+        "dc-block" => Ok(OutputFilter::DcBlock),
         other => {
             if let Some(hz) = other.strip_prefix("lp:")
                 && let Ok(cutoff_hz) = hz.parse::<u32>()
@@ -439,7 +440,7 @@ fn parse_filter(spec: &str) -> Result<OutputFilter, io::Error> {
             }
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid --filter (expected none, md1, md1-va3, md2, or lp:<hz>)",
+                "invalid --filter (expected none, md1, md1-va3, md2, dc-block, or lp:<hz>)",
             ))
         }
     }
@@ -480,7 +481,7 @@ fn write_wav(path: &str, rate_hz: u32, frames: &[[i16; 2]]) -> io::Result<()> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: vgm <input.vgm> <output.wav> [--ym2612|--ym3438] [--linear|--band-limited] [--filter none|md1|md1-va3|md2|lp:<hz>] [--rate <hz>] [--loops <n>] [--fade <secs>] [--mute <mask>]",
+        "usage: vgm <input.vgm> <output.wav> [--ym2612|--ym3438] [--linear|--band-limited] [--filter none|md1|md1-va3|md2|dc-block|lp:<hz>] [--rate <hz>] [--loops <n>] [--fade <secs>] [--mute <mask>]",
     )
 }
 

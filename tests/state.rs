@@ -165,3 +165,98 @@ fn load_state_rejects_corrupt_buffers_without_mutating_chip() {
     // Chip state must remain untouched after every failed load.
     assert_eq!(chip.save_state(), good);
 }
+
+#[test]
+fn dc_block_filter_round_trips_and_state_error_implements_error() {
+    let mut chip = busy_chip(ChipVariant::Ym2612Discrete, ResampleMode::BandLimited)
+        .with_output_filter(OutputFilter::DcBlock);
+    let mut warmup = [[0.0_f32; 2]; 256];
+    chip.render_stereo_f32(48_000, &mut warmup);
+    let snap = chip.save_state();
+
+    let mut restored = Opn2::new(ChipVariant::Ym3438Cmos);
+    restored.load_state(&snap).expect("valid dc-block snapshot");
+    assert_eq!(restored.output_filter(), OutputFilter::DcBlock);
+
+    let mut a = [[0.0_f32; 2]; 512];
+    let mut b = [[0.0_f32; 2]; 512];
+    chip.render_stereo_f32(48_000, &mut a);
+    restored.render_stereo_f32(48_000, &mut b);
+    assert_eq!(a, b);
+
+    let err: &dyn core::error::Error = &StateError::InvalidMagic;
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn fuzz_corrupt_snapshots_and_random_register_writes_never_panic() {
+    let mut seed = 0x1234_5678u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+
+    let base = busy_chip(ChipVariant::Ym2612Discrete, ResampleMode::BandLimited);
+    let valid = base.save_state();
+    let mut probe = base.clone();
+
+    // Flip bits across every single byte offset of a valid snapshot.
+    for offset in 0..STATE_SIZE {
+        let mut mutated = valid;
+        mutated[offset] ^= 0xFF;
+        if probe.load_state(&mutated).is_ok() {
+            // Any accepted mutation must remain safely renderable without panics.
+            let mut out = [[0.0_f32; 2]; 16];
+            probe.render_stereo_f32(48_000, &mut out);
+            assert!(out.iter().all(|[l, r]| l.is_finite() && r.is_finite()));
+        }
+    }
+
+    // Random garbage buffers of varying lengths (short, exact, oversized).
+    let mut guard = base.clone();
+    for len in [
+        0usize,
+        1,
+        4,
+        6,
+        32,
+        STATE_SIZE - 1,
+        STATE_SIZE,
+        STATE_SIZE + 1,
+    ] {
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = (next() & 0xFF) as u8;
+        }
+        let _ = guard.load_state(&buf);
+    }
+
+    // Random register/port write storm + rendering + save/load round-trips.
+    let mut chip = Opn2::new(ChipVariant::Ym2612Discrete)
+        .with_resample_mode(ResampleMode::BandLimited)
+        .with_output_filter(OutputFilter::DcBlock);
+    let mut f32_buf = [[0.0_f32; 2]; 32];
+    let mut i16_buf = [[0_i16; 2]; 32];
+    for step in 0..500 {
+        for _ in 0..8 {
+            let port = (next() & 3) as u8;
+            let val = (next() & 0xFF) as u8;
+            chip.write_port(port, val);
+        }
+        chip.advance_master_clocks(next() % 400, |_| {});
+        if step % 2 == 0 {
+            chip.render_stereo_f32(48_000, &mut f32_buf);
+            assert!(f32_buf.iter().all(|[l, r]| l.is_finite() && r.is_finite()));
+        } else {
+            chip.render_stereo_i16(44_100, &mut i16_buf);
+        }
+        if step % 50 == 0 {
+            let snap = chip.save_state();
+            let mut clone = Opn2::new(ChipVariant::Ym3438Cmos);
+            clone.load_state(&snap).expect("fresh snapshot valid");
+            assert_eq!(clone.save_state(), snap);
+        }
+    }
+}

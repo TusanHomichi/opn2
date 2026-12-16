@@ -204,3 +204,69 @@ fn output_filters_are_chunk_independent_and_attenuate_high_frequencies() {
         "2nd-order MD2 ({md2}) < 1st-order MD1 ({md1})"
     );
 }
+
+#[test]
+fn dc_block_removes_discrete_ym2612_idle_offset_and_preserves_audio() {
+    let mut idle = Opn2::new(ChipVariant::Ym2612Discrete).with_output_filter(OutputFilter::DcBlock);
+    let frames = rendered(&mut idle, 48_000, &[24_000]);
+    let tail = frames[20_000..]
+        .iter()
+        .map(|f| f[0].abs().max(f[1].abs()))
+        .fold(0.0_f32, f32::max);
+    assert!(tail < 1e-4, "idle DC offset should settle near 0: {tail}");
+
+    // Audio passband (~440 Hz) passes at essentially unity gain and is chunk-independent.
+    let mut whole = sine(4, 0x2B3, 1).with_output_filter(OutputFilter::DcBlock);
+    let mut split = sine(4, 0x2B3, 1).with_output_filter(OutputFilter::DcBlock);
+    let full = rendered(&mut whole, 48_000, &[4096]);
+    let pieces = rendered(&mut split, 48_000, &[7, 61, 509, 1021, 2498]);
+    assert_eq!(pieces, full);
+
+    let mut dry = sine(4, 0x2B3, 1);
+    let dry_frames = rendered(&mut dry, 48_000, &[4096]);
+    let dc_peak = full[2048..]
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0_f32, f32::max);
+    let dry_peak = dry_frames[2048..]
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (dc_peak / dry_peak - 1.0).abs() < 0.02,
+        "passband gain {dc_peak} vs {dry_peak}"
+    );
+}
+
+#[test]
+fn mix_stereo_f32_and_i16_add_into_existing_buffers() {
+    for mode in [ResampleMode::Linear, ResampleMode::BandLimited] {
+        let mut ref_chip = sine(4, 0x2B3, 2)
+            .with_resample_mode(mode)
+            .with_output_filter(OutputFilter::MegaDriveModel1);
+        let mut mix_chip = ref_chip.clone();
+        let mut ref_f32 = vec![[0.0_f32; 2]; 512];
+        ref_chip.render_stereo_f32(48_000, &mut ref_f32);
+
+        let mut mix_f32 = vec![[0.25_f32, -0.5_f32]; 512];
+        mix_chip.mix_stereo_f32(48_000, 0.5, &mut mix_f32[..123]);
+        mix_chip.mix_stereo_f32(48_000, 0.5, &mut mix_f32[123..]);
+        for (i, (&base, &mixed)) in ref_f32.iter().zip(&mix_f32).enumerate() {
+            assert!(
+                (mixed[0] - (0.25 + base[0] * 0.5)).abs() < 1e-6,
+                "{mode:?} f32 left frame {i}"
+            );
+            assert!(
+                (mixed[1] - (-0.5 + base[1] * 0.5)).abs() < 1e-6,
+                "{mode:?} f32 right frame {i}"
+            );
+        }
+
+        // i16 mixing saturates cleanly without wrapping.
+        let mut sat_chip = sine(4, 0x2B3, 2).with_resample_mode(mode);
+        let mut mix_i16 = vec![[i16::MAX - 10, i16::MIN + 10]; 256];
+        sat_chip.mix_stereo_i16(48_000, 1.0, &mut mix_i16);
+        assert!(mix_i16.iter().any(|&[l, _]| l == i16::MAX));
+        assert!(mix_i16.iter().any(|&[_, r]| r == i16::MIN));
+    }
+}

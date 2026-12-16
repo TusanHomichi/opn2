@@ -42,10 +42,10 @@
 //! written on the boundary. This model treats the special-mode pairs the
 //! same; no measurement covers them.
 
-use crate::Opn2;
 use crate::channel::OPERATORS;
 use crate::phase::Pitch;
 use crate::timing::Input;
+use crate::{CHANNEL_3, Opn2};
 
 /// Operator index (S1..S4) for each register offset `+0`, `+4`, `+8`, `+C`.
 const REGISTER_OPERATOR: [usize; OPERATORS] = [0, 2, 1, 3];
@@ -155,7 +155,8 @@ impl Opn2 {
                     return;
                 };
                 let operator = REGISTER_OPERATOR[usize::from((register >> 2) & 3)];
-                self.channels[channel].operators[operator].write(register >> 4, value);
+                self.core.channels[channel].operators[operator].write(register >> 4, value);
+                self.core.channels[channel].mark_unsettled();
             }
             0xA0..=0xB7 => self.apply_channel(bank, register, value),
             _ => {}
@@ -164,13 +165,17 @@ impl Opn2 {
 
     fn apply_global(&mut self, register: u8, value: u8) {
         match register {
-            0x22 => self.lfo.write(value),
-            0x24 => self.timers.write_a_high(value),
-            0x25 => self.timers.write_a_low(value),
-            0x26 => self.timers.write_b(value),
+            0x22 => self.core.lfo.write(value),
+            0x24 => self.core.timers.write_a_high(value),
+            0x25 => self.core.timers.write_a_low(value),
+            0x26 => self.core.timers.write_b(value),
             0x27 => {
-                self.channel3_mode = value >> 6;
-                self.timers.write_control(value);
+                let mode = value >> 6;
+                if self.core.channel3_mode != mode {
+                    self.core.channel3_mode = mode;
+                    self.core.channels[CHANNEL_3].mark_unsettled();
+                }
+                self.core.timers.write_control(value);
             }
             0x28 => {
                 let channel = match value & 7 {
@@ -178,11 +183,11 @@ impl Opn2 {
                     code @ 4..=6 => usize::from(code - 1),
                     _ => return,
                 };
-                let pitches = self.channel_pitches(channel);
-                self.channels[channel].write_keys(value, pitches);
+                let pitches = self.core.channel_pitches(channel);
+                self.core.channels[channel].write_keys(value, pitches);
             }
-            0x2A => self.dac_sample = value,
-            0x2B => self.dac_enabled = value & 0x80 != 0,
+            0x2A => self.core.dac_sample = value,
+            0x2B => self.core.dac_enabled = value & 0x80 != 0,
             _ => {}
         }
     }
@@ -191,12 +196,13 @@ impl Opn2 {
         let special = usize::from(register & 3);
         match register & 0xFC {
             0xA8 | 0xAC if bank == 0 && special < 3 => {
-                let registers = &mut self.special.0[SPECIAL_OPERATOR[special]];
+                let registers = &mut self.core.special.0[SPECIAL_OPERATOR[special]];
                 if register & 4 == 0 {
                     registers.write_low(value);
                 } else {
                     registers.write_high(value);
                 }
+                self.core.channels[CHANNEL_3].mark_unsettled();
                 return;
             }
             0xA8 | 0xAC => return,
@@ -205,10 +211,16 @@ impl Opn2 {
         let Some(channel) = channel_index(bank, register) else {
             return;
         };
-        let channel = &mut self.channels[channel];
+        let channel = &mut self.core.channels[channel];
         match register & 0xFC {
-            0xA0 => channel.pitch.write_low(value),
-            0xA4 => channel.pitch.write_high(value),
+            0xA0 => {
+                channel.pitch.write_low(value);
+                channel.mark_unsettled();
+            }
+            0xA4 => {
+                channel.pitch.write_high(value);
+                channel.mark_unsettled();
+            }
             0xB0 => channel.write_algorithm(value),
             0xB4 => channel.write_output(value),
             _ => {}
@@ -238,11 +250,15 @@ mod tests {
     fn key_register_maps_channel_codes_and_slots() {
         let mut chip = chip();
         chip.write_register(0, 0x28, 0x10 | 0x80 | 5);
-        assert_eq!(chip.channels[4].key_registers(), [true, false, false, true]);
+        assert_eq!(
+            chip.core.channels[4].key_registers(),
+            [true, false, false, true]
+        );
         chip.write_register(0, 0x28, 0xF3);
         chip.write_register(0, 0x28, 0xF7);
         assert!(
-            chip.channels
+            chip.core
+                .channels
                 .iter()
                 .enumerate()
                 .all(|(index, channel)| index == 4 || channel.key_registers() == [false; 4])
@@ -252,7 +268,7 @@ mod tests {
             let mut expected = [false; 4];
             expected[operator] = true;
             assert_eq!(
-                chip.channels[0].key_registers(),
+                chip.core.channels[0].key_registers(),
                 expected,
                 "`$28` bit {bit:#04x}"
             );
@@ -265,7 +281,7 @@ mod tests {
         for (offset, value) in [(0x0, 0x11), (0x4, 0x12), (0x8, 0x13), (0xC, 0x14)] {
             chip.write_register(1, 0x40 + offset + 2, value);
         }
-        let levels: Vec<u8> = chip.channels[5]
+        let levels: Vec<u8> = chip.core.channels[5]
             .operators
             .iter()
             .map(|operator| operator.written.scale.total_level)
@@ -273,7 +289,7 @@ mod tests {
         assert_eq!(levels, [0x11, 0x13, 0x12, 0x14]);
         chip.write_register(0, 0x43, 0x7F);
         chip.write_register(1, 0x4F, 0x7F);
-        assert!(chip.channels.iter().all(|c| {
+        assert!(chip.core.channels.iter().all(|c| {
             c.operators
                 .iter()
                 .all(|o| o.written.scale.total_level != 0x7F)
@@ -286,24 +302,24 @@ mod tests {
         chip.write_register(0, 0xA4, 0x22);
         chip.write_register(0, 0xA5, 0x13);
         assert_eq!(
-            chip.channels[0].pitch.pitch(),
+            chip.core.channels[0].pitch.pitch(),
             Pitch::default(),
             "nothing commits before the low byte"
         );
         chip.write_register(0, 0xA0, 0x44);
         chip.write_register(0, 0xA1, 0x55);
         assert_eq!(
-            chip.channels[0].pitch.pitch(),
+            chip.core.channels[0].pitch.pitch(),
             Pitch::from_registers(0x22, 0x44)
         );
         assert_eq!(
-            chip.channels[1].pitch.pitch(),
+            chip.core.channels[1].pitch.pitch(),
             Pitch::from_registers(0x13, 0x55)
         );
         chip.write_register(1, 0xA4, 0x3F);
         chip.write_register(1, 0xA0, 0xFF);
         assert_eq!(
-            chip.channels[3].pitch.pitch(),
+            chip.core.channels[3].pitch.pitch(),
             Pitch {
                 fnum: 0x7FF,
                 block: 7
@@ -322,8 +338,9 @@ mod tests {
             chip.write_register(0, register, register);
         }
         let pitches = chip
+            .core
             .special
-            .with_channel_pitch(chip.channels[2].pitch)
+            .with_channel_pitch(chip.core.channels[2].pitch)
             .map(|registers| registers.pitch());
         assert_eq!(
             pitches,
@@ -334,10 +351,13 @@ mod tests {
                 Pitch::from_registers(0x04, 0xA2),
             ]
         );
-        let before = chip.special.0;
+        let before = chip.core.special.0;
         chip.write_register(1, 0xAD, 0x3F);
         chip.write_register(1, 0xA9, 0xFF);
-        assert_eq!(chip.special.0, before, "bank 1 has no special registers");
+        assert_eq!(
+            chip.core.special.0, before,
+            "bank 1 has no special registers"
+        );
     }
 
     #[test]
@@ -358,11 +378,11 @@ mod tests {
         let mut chip = chip();
         chip.write_register(1, 0x2B, 0x80);
         chip.write_register(1, 0x28, 0xF0);
-        assert!(!chip.dac_enabled);
-        assert_eq!(chip.channels[0].key_registers(), [false; 4]);
+        assert!(!chip.core.dac_enabled);
+        assert_eq!(chip.core.channels[0].key_registers(), [false; 4]);
         chip.write_register(0, 0x2B, 0x80);
         chip.write_register(0, 0x2A, 0x12);
-        assert!(chip.dac_enabled);
-        assert_eq!(chip.dac_sample, 0x12);
+        assert!(chip.core.dac_enabled);
+        assert_eq!(chip.core.dac_sample, 0x12);
     }
 }

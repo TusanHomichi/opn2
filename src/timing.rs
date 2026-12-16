@@ -247,14 +247,25 @@ impl<T: Copy + Default, const N: usize> Delay<T, N> {
 
     /// Takes this sample's value and returns the one from `samples` samples
     /// ago.
+    #[inline]
     pub(crate) fn push(&mut self, value: T) -> T {
-        let Some(oldest) = self.samples.checked_sub(1) else {
-            return value;
-        };
-        let out = self.held[oldest];
-        self.held.copy_within(..oldest, 1);
-        self.held[0] = value;
-        out
+        match self.samples {
+            0 => value,
+            1 => core::mem::replace(&mut self.held[0], value),
+            2 => {
+                let out = self.held[1];
+                self.held[1] = self.held[0];
+                self.held[0] = value;
+                out
+            }
+            n => {
+                let oldest = n - 1;
+                let out = self.held[oldest];
+                self.held.copy_within(..oldest, 1);
+                self.held[0] = value;
+                out
+            }
+        }
     }
 }
 

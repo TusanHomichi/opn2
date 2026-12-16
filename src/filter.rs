@@ -23,6 +23,9 @@ pub const MODEL1_VA3_CUTOFF_HZ: u32 = 2_840;
 /// Cutoff frequency used for the 2nd-order Mega Drive Model 2 low-pass filter.
 pub const MODEL2_CUTOFF_HZ: u32 = 3_390;
 
+/// Cutoff frequency of [`OutputFilter::DcBlock`] (1st-order AC-coupling high-pass).
+pub const DC_BLOCK_CUTOFF_HZ: u32 = 5;
+
 /// Optional analog post-filter applied by [`crate::Opn2::render_stereo_f32`]
 /// and [`crate::Opn2::render_stereo_i16`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -41,6 +44,9 @@ pub enum OutputFilter {
         /// -3 dB cutoff frequency in hertz.
         cutoff_hz: u32,
     },
+    /// 1st-order AC-coupling DC blocker (~5 Hz high-pass), removing the
+    /// discrete YM2612's idle `+24` ladder DC offset without coloring bass.
+    DcBlock,
 }
 
 /// Stereo IIR filter state (Direct Form II transposed biquad, supporting both
@@ -109,6 +115,9 @@ impl FilterState {
             OutputFilter::MegaDriveModel2 => {
                 self.set_second_order_butterworth(f64::from(MODEL2_CUTOFF_HZ), fs)
             }
+            OutputFilter::DcBlock => {
+                self.set_first_order_highpass(f64::from(DC_BLOCK_CUTOFF_HZ), fs)
+            }
         }
     }
 
@@ -117,6 +126,18 @@ impl FilterState {
         self.b1 = 0.0;
         self.b2 = 0.0;
         self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
+    /// Bilinear-transformed 1st-order RC high-pass filter (`H(s) = (s/wc) / (1 + s/wc)`).
+    fn set_first_order_highpass(&mut self, cutoff_hz: f64, sample_rate_hz: f64) {
+        let ratio = (cutoff_hz / sample_rate_hz).clamp(1e-6, 0.49);
+        let k = tan_approx(PI * ratio);
+        let norm = 1.0 / (1.0 + k);
+        self.b0 = norm;
+        self.b1 = -norm;
+        self.b2 = 0.0;
+        self.a1 = (k - 1.0) * norm;
         self.a2 = 0.0;
     }
 

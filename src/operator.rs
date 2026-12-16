@@ -30,9 +30,17 @@ const SIGN_BIT: u32 = 0x200;
 const MIRROR_BIT: u32 = 0x100;
 const IMPLIED_MANTISSA_BIT: u32 = 0x400;
 
+/// Attenuation threshold at or above which `sine_unit` always outputs 0:
+/// `0x340 << 2 = 0xD00` (`level >> 8 >= 13`, and `(mantissa << 2) < 2^13`).
+const SILENT_ATTENUATION: u16 = 0x340;
+
 /// The sine unit: a 10-bit phase and a 10-bit attenuation to a signed
 /// sample in -8168..=8168.
+#[inline]
 pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
+    if attenuation >= SILENT_ATTENUATION {
+        return 0;
+    }
     let phase = phase & PHASE_BITS_MASK;
     let mut index = phase & 0xFF;
     if phase & MIRROR_BIT != 0 {
@@ -40,8 +48,7 @@ pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
     }
     let level = u32::from(LOG_SIN_ROM[index as usize]) + (u32::from(attenuation) << 2);
     let mantissa = u32::from(EXP_ROM[((level & 0xFF) ^ 0xFF) as usize]) | IMPLIED_MANTISSA_BIT;
-    let magnitude = (mantissa << 2) >> (level >> 8);
-    let magnitude = i32::try_from(magnitude).expect("a 13-bit magnitude fits an i32");
+    let magnitude = ((mantissa << 2) >> (level >> 8)) as i32;
     if phase & SIGN_BIT == 0 {
         magnitude
     } else {
@@ -300,8 +307,57 @@ impl Operator {
         }
     }
 
+    /// Fast-path steady-state envelope clock when no key edges or CSM key are
+    /// arriving and `self.key` is `On` or `Off` (never `PendingRelease`).
+    #[inline]
+    pub(crate) fn clock_envelope_settled(&mut self, key_code: u8, eg_counter: Option<u16>) {
+        let registers = &self.registers.control.envelope;
+        if registers.ssg & 8 == 0 {
+            self.envelope
+                .clock_settled_no_ssg(registers, key_code, eg_counter);
+        } else {
+            let step = ssg::step(
+                &mut self.envelope,
+                registers,
+                key_code,
+                self.key,
+                KeyEdges::default(),
+            );
+            if step.resets_phase() {
+                self.phase = 0;
+            }
+            if !step.restarts_envelope() {
+                self.envelope
+                    .before_keys(registers, key_code, eg_counter, KeyEdges::default());
+            }
+            ssg::update_inversion(&mut self.envelope, registers);
+        }
+    }
+
+    /// This sample's output for a settled operator (`self.key != PendingRelease`).
+    #[inline]
+    pub(crate) fn output_settled(&self, modulation: i32, am: u16) -> i32 {
+        let registers = &self.registers.control.envelope;
+        let envelope = if registers.ssg & 8 == 0 {
+            self.envelope.attenuation
+        } else {
+            self.envelope.output(registers)
+        };
+        let scale = &self.registers.scale;
+        let attenuation = total_attenuation(envelope, scale.total_level, scale.am_enabled, am);
+        let phase = phase::phase_output(self.phase).wrapping_add_signed(modulation >> 1);
+        sine_unit(phase, attenuation)
+    }
+
+    /// Advances the phase counter by a precomputed increment.
+    #[inline]
+    pub(crate) fn advance_by(&mut self, increment: u32) {
+        self.phase = phase::advance(self.phase, increment);
+    }
+
     /// This sample's output for a modulation input (in sine-unit phase
     /// steps, before halving) and the channel's AM attenuation.
+    #[inline]
     pub(crate) fn output(&self, modulation: i32, am: u16) -> i32 {
         let registers = &self.registers.control.envelope;
         let envelope = if self.key == KeyState::PendingRelease {
