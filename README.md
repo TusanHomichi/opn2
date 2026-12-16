@@ -1,6 +1,8 @@
 # opn2
 
 [![CI](https://github.com/TusanHomichi/opn2/actions/workflows/ci.yml/badge.svg)](https://github.com/TusanHomichi/opn2/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/opn2.svg)](https://crates.io/crates/opn2)
+[![docs.rs](https://docs.rs/opn2/badge.svg)](https://docs.rs/opn2)
 
 A Rust library for the Yamaha YM2612 and YM3438 FM synthesizers. Write
 registers or bus ports, advance the chip, and read stereo samples. It
@@ -38,11 +40,8 @@ the timbre.
 ## Use it in a Rust project
 
 ```sh
-cargo add opn2 --git https://github.com/TusanHomichi/opn2
+cargo add opn2
 ```
-
-Cargo records the selected revision in your lockfile. Use `--rev <commit>`
-to request a specific revision.
 
 ```rust
 use opn2::{ChipVariant, Opn2};

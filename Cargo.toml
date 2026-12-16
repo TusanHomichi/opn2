@@ -1,10 +1,11 @@
 [package]
 name = "opn2"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/TusanHomichi/opn2"
+documentation = "https://docs.rs/opn2"
 readme = "README.md"
 exclude = ["/.github/", "/.gitattributes", "/.gitignore"]
 description = "A dependency-free Rust emulator of the Yamaha YM2612 and YM3438 FM synthesizers"

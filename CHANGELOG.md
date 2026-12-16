@@ -4,6 +4,8 @@ All notable changes to `opn2` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added
 - `ChipVariant::Ym3438Asic` for Mega Drive / Genesis Model 2 integrated ASIC OPN2C (linear CMOS 9-bit DAC with 4-port status mirroring).
 - Lazy-triggered true 24-slot intra-sample TDM execution engine (`src/slot.rs`) via `advance_master_clocks`, plus `MASTER_CLOCKS_PER_SLOT`, `SLOTS_PER_SAMPLE`, and `current_slot()`—executing multiple mid-sample writes (even to the same register within one 144-clock sample) at their exact 6-clock operator slot with zero fast-path overhead on boundary writes.
