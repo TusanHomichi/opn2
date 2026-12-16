@@ -113,8 +113,8 @@ pub(crate) enum Input {
     /// slot 14. Check modulators at the operator slot and carriers at the
     /// accumulator slot.
     Scale,
-    /// AMS (`$B4` bits 5-4) and the F-number and block from an `$A0` written
-    /// without its `$A4`: slot 8.
+    /// AMS (`$B4` bits 5-4), PMS (`$B4` bits 2-0), and the F-number and block
+    /// from an `$A0` written without its `$A4`: slot 8.
     Pitch,
     /// The F-number and block from an `$A0` written right after its `$A4`
     /// on the same boundary: slot 16.

@@ -15,8 +15,8 @@
 //! counter from N, and an overflow reloads it as well. Bits 2-3 (ENABLE) let
 //! an overflow raise its status flag. Bits 4-5 (RESET) clear the flags. A
 //! stopped timer neither counts nor raises its flag. Status bit 0 is timer
-//! A's flag and bit 1 is timer B's. The busy flag (bit 7) is not modeled and
-//! reads 0.
+//! A's flag and bit 1 is timer B's; the busy flag (bit 7) is combined in
+//! [`crate::Opn2::read_status`].
 //!
 //! Timer A's overflow also drives CSM key-on (see [`crate::Opn2`]), whether
 //! or not its flag is enabled. Only the overflow does: loading timer A with
@@ -40,12 +40,12 @@ const FLAG_A: u8 = 0x01;
 const FLAG_B: u8 = 0x02;
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Timer {
+pub(crate) struct Timer {
     /// The reload value N.
-    reload: u16,
-    counter: u16,
-    running: bool,
-    flag_enabled: bool,
+    pub(crate) reload: u16,
+    pub(crate) counter: u16,
+    pub(crate) running: bool,
+    pub(crate) flag_enabled: bool,
 }
 
 impl Timer {
@@ -73,10 +73,10 @@ impl Timer {
 /// Both timers, the timer B prescaler, and the status flags.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Timers {
-    a: Timer,
-    b: Timer,
-    b_prescaler: u8,
-    flags: u8,
+    pub(crate) a: Timer,
+    pub(crate) b: Timer,
+    pub(crate) b_prescaler: u8,
+    pub(crate) flags: u8,
 }
 
 impl Timers {
@@ -126,6 +126,22 @@ impl Timers {
     /// The status byte's timer flags.
     pub(crate) fn status(&self) -> u8 {
         self.flags
+    }
+
+    /// Read-only snapshot of both timers.
+    pub(crate) fn state(&self) -> crate::inspect::TimerState {
+        crate::inspect::TimerState {
+            a_reload: self.a.reload,
+            a_counter: self.a.counter,
+            a_running: self.a.running,
+            a_flag_enabled: self.a.flag_enabled,
+            a_flag: self.flags & FLAG_A != 0,
+            b_reload: self.b.reload as u8,
+            b_counter: self.b.counter as u8,
+            b_running: self.b.running,
+            b_flag_enabled: self.b.flag_enabled,
+            b_flag: self.flags & FLAG_B != 0,
+        }
     }
 }
 

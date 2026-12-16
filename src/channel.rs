@@ -178,7 +178,7 @@ fn slot(channel: usize, operator: usize) -> usize {
 /// Samples from a `$28` write to `operator`'s envelope on `channel`: the
 /// channel's key path, and a sample more for the slots that take control
 /// inputs late.
-fn key_delay(channel: usize, operator: usize) -> usize {
+pub(crate) fn key_delay(channel: usize, operator: usize) -> usize {
     CHANNEL_TIMING[channel].key_delay + Input::Control.delay(slot(channel, operator))
 }
 
@@ -200,43 +200,45 @@ pub(crate) struct Panned {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Channel {
     /// Which channel this is, 0..6, which fixes its operators' slots.
-    index: usize,
+    pub(crate) index: usize,
     pub(crate) operators: [Operator; OPERATORS],
     /// The pitch from `$A0`/`$A4`.
     pub(crate) pitch: PitchRegisters,
-    algorithm: u8,
+    pub(crate) algorithm: u8,
     /// `$B0`'s algorithm a sample ago, used for modulators and carrier bits
     /// whose slots are still before [`Input::Scale`]'s first slot.
-    previous_algorithm: u8,
+    pub(crate) previous_algorithm: u8,
     /// FB as `$B0` last set it.
-    feedback: u8,
+    pub(crate) feedback: u8,
     pub(crate) left: bool,
     pub(crate) right: bool,
-    ams: u8,
+    pub(crate) ams: u8,
     /// `$B4`'s AMS a sample ago, for slots before [`Input::Pitch`] (slot 8).
-    previous_ams: u8,
-    pms: u8,
+    pub(crate) previous_ams: u8,
+    pub(crate) pms: u8,
+    /// `$B4`'s PMS a sample ago, aligned with AMS and pitch on [`Input::Pitch`] (slot 8).
+    pub(crate) previous_pms: u8,
     /// Each operator's `$28` key bit and the edges on their way to it.
-    keys: [KeyLine; OPERATORS],
+    pub(crate) keys: [KeyLine; OPERATORS],
     /// Each operator's pitch a sample ago, for the slots that take it late.
-    previous_pitches: [Pitch; OPERATORS],
+    pub(crate) previous_pitches: [Pitch; OPERATORS],
     /// Each operator's key code from the previous sample's heard pitch:
     /// the envelope generator sees key code one sample after the phase
     /// generator does (black-box measurement on all 24 slots).
-    envelope_key_codes: [u8; OPERATORS],
+    pub(crate) envelope_key_codes: [u8; OPERATORS],
     /// `$B0`'s FB a sample ago.
-    previous_feedback: u8,
+    pub(crate) previous_feedback: u8,
     /// The CSM key a sample ago.
-    previous_extra_key: bool,
+    pub(crate) previous_extra_key: bool,
     /// S1's last two outputs, newest first.
-    feedback_history: [i32; 2],
+    pub(crate) feedback_history: [i32; 2],
     /// Every operator's output from the previous sample.
-    previous: [i32; OPERATORS],
+    pub(crate) previous: [i32; OPERATORS],
     /// The FM output latch: 9-bit levels on their way to the pan stage.
-    latch: Delay<i32, MAX_FM_LATCH>,
+    pub(crate) latch: Delay<i32, MAX_FM_LATCH>,
     /// The panned level on its way to the DAC, holding a silent level with
     /// the power-on pan bits from power-on.
-    panned: Delay<Panned, MAX_OUTPUT_DELAY>,
+    pub(crate) panned: Delay<Panned, MAX_OUTPUT_DELAY>,
 }
 
 /// `$B4` as reset leaves it: every register clears except the pan bits,
@@ -267,7 +269,8 @@ impl Channel {
             ams: 0,
             previous_ams: 0,
             pms: 0,
-            keys: std::array::from_fn(|operator| KeyLine::new(key_delay(index, operator))),
+            previous_pms: 0,
+            keys: core::array::from_fn(|operator| KeyLine::new(key_delay(index, operator))),
             previous_pitches: [Pitch::default(); OPERATORS],
             envelope_key_codes: [0; OPERATORS],
             previous_feedback: 0,
@@ -340,7 +343,7 @@ impl Channel {
         for (index, operator) in self.operators.iter_mut().enumerate() {
             operator.take_up(|input| at_once(index, input));
         }
-        let heard: [Pitch; OPERATORS] = std::array::from_fn(|index| {
+        let heard: [Pitch; OPERATORS] = core::array::from_fn(|index| {
             let registers = pitches[index];
             if at_once(index, registers.input()) {
                 registers.pitch()
@@ -394,7 +397,12 @@ impl Channel {
 
         for (index, operator) in self.operators.iter_mut().enumerate() {
             let pitch = heard[index];
-            operator.advance(pitch, vibrato(pitch.fnum, self.pms, lfo.pm_step));
+            let pms = if at_once(index, Input::Pitch) {
+                self.pms
+            } else {
+                self.previous_pms
+            };
+            operator.advance(pitch, vibrato(pitch.fnum, pms, lfo.pm_step));
         }
 
         for operator in &mut self.operators {
@@ -405,6 +413,7 @@ impl Channel {
         self.previous_feedback = self.feedback;
         self.previous_algorithm = self.algorithm;
         self.previous_ams = self.ams;
+        self.previous_pms = self.pms;
         self.previous_extra_key = extra_key;
         self.pitch.end_boundary();
         let computed = mix(current, carriers);
@@ -423,7 +432,7 @@ impl Channel {
     }
 
     fn modulators(&self) -> [u8; OPERATORS] {
-        std::array::from_fn(|target| {
+        core::array::from_fn(|target| {
             MODULATORS[self.algorithm_at(slot(self.index, target))][target]
         })
     }
@@ -441,6 +450,22 @@ impl Channel {
             level,
             left: self.left,
             right: self.right,
+        }
+    }
+
+    /// Read-only snapshot of this channel's registers and four operators.
+    pub(crate) fn state(&self) -> crate::inspect::ChannelState {
+        let pitch = self.pitch.pitch();
+        crate::inspect::ChannelState {
+            fnum: pitch.fnum,
+            block: pitch.block,
+            algorithm: self.algorithm,
+            feedback: self.feedback,
+            left: self.left,
+            right: self.right,
+            ams: self.ams,
+            pms: self.pms,
+            operators: core::array::from_fn(|i| self.operators[i].state(self.keys[i].register())),
         }
     }
 

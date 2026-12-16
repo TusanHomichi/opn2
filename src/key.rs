@@ -78,12 +78,12 @@ pub(crate) struct AttackWrite {
 
 /// What one boundary's `$28` writes send one operator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Written {
-    edges: Edges,
+pub(crate) struct Written {
+    pub(crate) edges: Edges,
     /// The KS and AR a key-on edge among them carries.
-    attack: Option<AttackWrite>,
+    pub(crate) attack: Option<AttackWrite>,
     /// The key code from a same-boundary paired pitch write a key-on edge carries.
-    key_code: Option<u8>,
+    pub(crate) key_code: Option<u8>,
 }
 
 /// What the envelope sees of `$28` in one sample.
@@ -129,13 +129,13 @@ impl KeyInput {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeyLine {
     /// The bit as last written.
-    register: bool,
+    pub(crate) register: bool,
     /// The bit as the envelope has it.
-    delivered: bool,
+    pub(crate) delivered: bool,
     /// What `$28` wrote since the last sample.
-    written: Written,
+    pub(crate) written: Written,
     /// What earlier boundaries wrote, on its way to the envelope.
-    line: Delay<Written, MAX_KEY_DELAY>,
+    pub(crate) line: Delay<Written, MAX_KEY_DELAY>,
 }
 
 impl KeyLine {
@@ -150,7 +150,6 @@ impl KeyLine {
     }
 
     /// The bit as last written to `$28`.
-    #[cfg(test)]
     pub(crate) fn register(&self) -> bool {
         self.register
     }
@@ -178,7 +177,7 @@ impl KeyLine {
             edges,
             attack,
             key_code,
-        } = self.line.push(std::mem::take(&mut self.written));
+        } = self.line.push(core::mem::take(&mut self.written));
         if let Some(last) = edges.states().last() {
             self.delivered = last;
         }

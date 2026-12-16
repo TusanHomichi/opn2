@@ -22,7 +22,7 @@ use crate::envelope::{Envelope, EnvelopeRegisters, KeyEdges, total_attenuation};
 use crate::key::{AttackWrite, KeyInput, KeyState};
 use crate::phase::{self, Pitch};
 use crate::ssg;
-use crate::tables::ROMS;
+use crate::tables::{EXP_ROM, LOG_SIN_ROM};
 use crate::timing::Input;
 
 const PHASE_BITS_MASK: u32 = 0x3FF;
@@ -38,9 +38,8 @@ pub(crate) fn sine_unit(phase: u32, attenuation: u16) -> i32 {
     if phase & MIRROR_BIT != 0 {
         index ^= 0xFF;
     }
-    let roms = &*ROMS;
-    let level = u32::from(roms.log_sin[index as usize]) + (u32::from(attenuation) << 2);
-    let mantissa = u32::from(roms.exp[((level & 0xFF) ^ 0xFF) as usize]) | IMPLIED_MANTISSA_BIT;
+    let level = u32::from(LOG_SIN_ROM[index as usize]) + (u32::from(attenuation) << 2);
+    let mantissa = u32::from(EXP_ROM[((level & 0xFF) ^ 0xFF) as usize]) | IMPLIED_MANTISSA_BIT;
     let magnitude = (mantissa << 2) >> (level >> 8);
     let magnitude = i32::try_from(magnitude).expect("a 13-bit magnitude fits an i32");
     if phase & SIGN_BIT == 0 {
@@ -64,9 +63,9 @@ pub(crate) struct ControlRegisters {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScaleRegisters {
     /// Detune, `$30` bits 6-4.
-    detune: u8,
+    pub(crate) detune: u8,
     /// Multiple, `$30` bits 3-0.
-    multiple: u8,
+    pub(crate) multiple: u8,
     /// Total level, `$40` bits 6-0.
     pub(crate) total_level: u8,
     /// AM enable, `$60` bit 7.
@@ -115,13 +114,13 @@ impl OperatorRegisters {
 /// Envelope rate registers and sustain level at the end of the previous
 /// sample, taken up together on [`Input::Rates`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RateLine {
-    key_scale: u8,
-    attack_rate: u8,
-    decay_rate: u8,
-    sustain_rate: u8,
-    sustain_level: u8,
-    release_rate: u8,
+pub(crate) struct RateLine {
+    pub(crate) key_scale: u8,
+    pub(crate) attack_rate: u8,
+    pub(crate) decay_rate: u8,
+    pub(crate) sustain_rate: u8,
+    pub(crate) sustain_level: u8,
+    pub(crate) release_rate: u8,
 }
 
 impl RateLine {
@@ -154,16 +153,16 @@ pub(crate) struct Operator {
     /// The registers the operator computes with: each group of `written` as
     /// of its last [`Operator::take_up`]. The channel decides when that is
     /// (see [`crate::channel`]).
-    registers: OperatorRegisters,
+    pub(crate) registers: OperatorRegisters,
     pub(crate) envelope: Envelope,
     /// Rate registers and sustain level at the end of the previous sample,
     /// taken up together on [`Input::Rates`]. Only `$50` (KS and AR) can
     /// ride a key edge.
-    rate_line: RateLine,
+    pub(crate) rate_line: RateLine,
     /// The 20-bit phase counter.
-    phase: u32,
+    pub(crate) phase: u32,
     /// The last combined `$28` and CSM key level.
-    key: KeyState,
+    pub(crate) key: KeyState,
 }
 
 impl Operator {
@@ -321,6 +320,29 @@ impl Operator {
         let scale = &self.registers.scale;
         let increment = phase::increment(pitch, vibrato, scale.detune, scale.multiple);
         self.phase = phase::advance(self.phase, increment);
+    }
+
+    /// Read-only snapshot of this operator's programmed registers and live state.
+    pub(crate) fn state(&self, key_on: bool) -> crate::inspect::OperatorState {
+        let scale = self.written.scale;
+        let env = self.written.control.envelope;
+        crate::inspect::OperatorState {
+            detune: scale.detune,
+            multiple: scale.multiple,
+            total_level: scale.total_level,
+            key_scale: env.key_scale,
+            attack_rate: env.attack_rate,
+            am_enabled: scale.am_enabled,
+            decay_rate: env.decay_rate,
+            sustain_rate: env.sustain_rate,
+            sustain_level: env.sustain_level,
+            release_rate: env.release_rate,
+            ssg: env.ssg,
+            envelope_phase: self.envelope.phase.into(),
+            attenuation: self.envelope.attenuation,
+            key_on,
+            phase_counter: self.phase,
+        }
     }
 
     /// The 20-bit phase counter, for tests.

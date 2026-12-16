@@ -4,7 +4,7 @@
 mod common;
 
 use common::{crossing_frequency, expected_frequency, program_voice, sine, sine_operators};
-use opn2::{ChipVariant, MASTER_CLOCKS_PER_SAMPLE, Opn2};
+use opn2::{ChipVariant, MASTER_CLOCKS_PER_SAMPLE, Opn2, ResampleMode};
 
 fn rendered(chip: &mut Opn2, rate: u32, chunks: &[usize]) -> Vec<[f32; 2]> {
     let mut out = Vec::new();
@@ -111,4 +111,58 @@ fn a_zero_output_rate_is_rejected() {
 #[should_panic(expected = "must be positive")]
 fn a_zero_master_clock_is_rejected() {
     let _ = Opn2::new(ChipVariant::Ym3438Cmos).with_master_clock(0);
+}
+
+#[test]
+fn band_limited_chunk_boundaries_change_nothing_and_keep_pitch() {
+    let expected = expected_frequency(4, 0x2B3, 3);
+    for rate in [44_100, 48_000, 32_000, 96_000] {
+        let mut whole_chip = sine(4, 0x2B3, 3).with_resample_mode(ResampleMode::BandLimited);
+        let whole = rendered(&mut whole_chip, rate, &[20_000]);
+
+        let mut piece_chip = sine(4, 0x2B3, 3).with_resample_mode(ResampleMode::BandLimited);
+        let sizes = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987];
+        let mut chunks: Vec<usize> = sizes.to_vec();
+        chunks.push(20_000 - sizes.iter().sum::<usize>());
+        let pieces = rendered(&mut piece_chip, rate, &chunks);
+        assert_eq!(
+            pieces, whole,
+            "band-limited chunk independence at {rate} Hz"
+        );
+
+        let left: Vec<f64> = whole[256..]
+            .iter()
+            .map(|frame| f64::from(frame[0]))
+            .collect();
+        let measured = crossing_frequency(&left, f64::from(rate));
+        assert!(
+            (measured / expected - 1.0).abs() < 0.001,
+            "band-limited {rate} Hz: {measured:.3} vs {expected:.3}"
+        );
+    }
+}
+
+#[test]
+fn render_stereo_i16_matches_f32_scaled_for_both_modes() {
+    for mode in [ResampleMode::Linear, ResampleMode::BandLimited] {
+        let mut f32_chip = sine(4, 640, 2).with_resample_mode(mode);
+        let mut i16_chip = f32_chip.clone();
+        let mut f32_buf = vec![[0.0_f32; 2]; 2048];
+        let mut i16_buf = vec![[0_i16; 2]; 2048];
+        f32_chip.render_stereo_f32(48_000, &mut f32_buf);
+        i16_chip.render_stereo_i16(48_000, &mut i16_buf);
+        for (i, (&f, &s)) in f32_buf.iter().zip(&i16_buf).enumerate() {
+            for side in 0..2 {
+                let expected = (f64::from(f[side]) * 32768.0)
+                    .round()
+                    .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                    as i16;
+                assert!(
+                    s[side].abs_diff(expected) <= 1,
+                    "{mode:?} frame {i} side {side}: got {}, expected {expected}",
+                    s[side]
+                );
+            }
+        }
+    }
 }

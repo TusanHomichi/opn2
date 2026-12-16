@@ -9,7 +9,7 @@ readme = "README.md"
 exclude = ["/.github/", "/.gitattributes", "/.gitignore"]
 description = "A dependency-free Rust emulator of the Yamaha YM2612 and YM3438 FM synthesizers"
 keywords = ["opn2", "ym2612", "ym3438", "fm", "synthesizer"]
-categories = ["multimedia::audio", "emulators"]
+categories = ["multimedia::audio", "emulators", "no-std"]
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -185,3 +185,40 @@ fn a_disabled_lfo_leaves_the_pitch_alone() {
         assert!((measured / plain - 1.0).abs() < 0.0002, "{measured:.4} Hz");
     }
 }
+
+#[test]
+fn changing_lfo_rate_mid_cycle_and_reenabling_updates_modulation() {
+    // Start at the slowest LFO rate (0: 109 samples/step), advance partway
+    // into a cycle, then switch to the fastest rate (7: 6 samples/step).
+    let s4 = Operator {
+        am_decay: 0x80,
+        ..Operator::SINE
+    };
+    let mut chip = lfo_voice(0x08, 0x30, s4, 5, 0x400);
+    render_left(&mut chip, 300);
+    chip.write_register(0, 0x22, 0x0F); // keep enabled, switch to fastest rate
+    let fast_cycle = 128 * 6;
+    let peaks = window_peaks(&render_left(&mut chip, fast_cycle * 2), 64);
+    let loudest = peaks.iter().copied().fold(0.0, f64::max);
+    let quietest = peaks.iter().copied().fold(f64::MAX, f64::min);
+    assert!(
+        decibels(loudest / quietest) > 10.0,
+        "fast LFO sweeps full AM depth"
+    );
+
+    // Disabling holds AM deep; re-enabling resumes sweeping from step 0.
+    chip.write_register(0, 0x22, 0x07);
+    let held = window_peaks(&render_left(&mut chip, 64 * 8), 64);
+    let held_span = decibels(
+        held.iter().copied().fold(0.0, f64::max) / held.iter().copied().fold(f64::MAX, f64::min),
+    );
+    assert!(held_span < 0.05, "disabled LFO holds steady: {held_span}");
+
+    chip.write_register(0, 0x22, 0x0F);
+    let resumed = window_peaks(&render_left(&mut chip, fast_cycle * 2), 64);
+    let resumed_span = decibels(
+        resumed.iter().copied().fold(0.0, f64::max)
+            / resumed.iter().copied().fold(f64::MAX, f64::min),
+    );
+    assert!(resumed_span > 10.0, "re-enabled LFO sweeps again");
+}

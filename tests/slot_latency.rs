@@ -410,6 +410,47 @@ fn ams_reaches_each_slot_on_pitch_slot_8() {
 }
 
 #[test]
+fn pms_reaches_each_slot_on_pitch_slot_8_a_sample_after_ams() {
+    // Enable LFO at rate 7 (period 6 samples/step) so at sample WRITE (4000)
+    // counter = (4000 / 6) & 0x7F = 26, pm_step = 6 (near the triangle peak).
+    // PMS changes the phase step at the end of the sample, so it is heard
+    // one sample after AMS (slot 8).
+    each_slot(|channel, operator, name| {
+        for variant in [ChipVariant::Ym3438Cmos, ChipVariant::Ym2612Discrete] {
+            let mut chip = Opn2::new(variant);
+            chip.write_register(0, 0x22, 0x0F); // LFO on, fastest rate
+            set_algorithm(&mut chip, channel, 7, 0);
+            for slot in 0..4 {
+                let patch = if slot == operator {
+                    SOLO
+                } else {
+                    Operator::SILENT
+                };
+                set_operator(&mut chip, channel, slot, patch);
+            }
+            // Use block 7 so a single sample of vibrato moves the 10-bit phase
+            // by multiple sine-table entries on the very first sample it acts.
+            set_pitch(&mut chip, channel, 7, 0x400);
+            write_channel_register(&mut chip, channel, 0xB4, 0xC0); // PMS 0
+            render(&mut chip, KEY_ON);
+            key(&mut chip, channel, 0xF);
+            render(&mut chip, WRITE - KEY_ON);
+
+            let mut reference = chip.clone();
+            write_channel_register(&mut chip, channel, 0xB4, 0xC7); // PMS 7
+            let ref_out = render(&mut reference, 16);
+            let new_out = render(&mut chip, 16);
+            let change = (0..16).find(|&i| ref_out[i] != new_out[i]);
+            assert_eq!(
+                change,
+                Some(AMS[channel][operator] + 1),
+                "{name} ({variant:?}) PMS"
+            );
+        }
+    });
+}
+
+#[test]
 fn a_pitch_on_one_boundary_reaches_each_slot_at_its_measured_sample() {
     let [high, low] = FNUM.to_be_bytes();
     each_slot(|channel, operator, name| {

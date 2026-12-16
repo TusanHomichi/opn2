@@ -58,13 +58,13 @@ const SPECIAL_OPERATOR: [usize; 3] = [2, 0, 1];
 /// latch until the `$A0`-style low byte commits both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PitchRegisters {
-    latch: u8,
+    pub(crate) latch: u8,
     /// Whether the latch was written since the last sample.
-    latched_on_boundary: bool,
-    pitch: Pitch,
+    pub(crate) latched_on_boundary: bool,
+    pub(crate) pitch: Pitch,
     /// Whether a low byte committed the pitch right after its high byte,
     /// on the boundary now ending.
-    paired_on_boundary: bool,
+    pub(crate) paired_on_boundary: bool,
 }
 
 impl PitchRegisters {
@@ -117,7 +117,7 @@ impl PitchRegisters {
 /// Channel 3's per-operator pitches for special and CSM modes: S1, S2 and
 /// S3's. S4 keeps the channel's own pitch.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SpecialPitches([PitchRegisters; 3]);
+pub(crate) struct SpecialPitches(pub(crate) [PitchRegisters; 3]);
 
 impl SpecialPitches {
     /// The four operators' pitch registers with channel 3's own for S4.
@@ -127,6 +127,14 @@ impl SpecialPitches {
     ) -> [PitchRegisters; OPERATORS] {
         let [s1, s2, s3] = self.0;
         [s1, s2, s3, channel]
+    }
+
+    /// The three special-mode pitches as `(fnum, block)` for S1, S2 and S3.
+    pub(crate) fn pitches(&self) -> [(u16, u8); 3] {
+        self.0.map(|registers| {
+            let pitch = registers.pitch();
+            (pitch.fnum, pitch.block)
+        })
     }
 
     /// Closes the sample boundary the writes landed on.

@@ -24,10 +24,10 @@ use crate::tables::{AM_SHIFT, LFO_PERIODS, PM_STEP_SHIFT, PM_STEPS};
 /// The LFO's state and its `$22` register.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Lfo {
-    enabled: bool,
-    frequency: u8,
-    divider: u8,
-    counter: u8,
+    pub(crate) enabled: bool,
+    pub(crate) frequency: u8,
+    pub(crate) divider: u8,
+    pub(crate) counter: u8,
 }
 
 /// The LFO outputs one native sample sees.
@@ -73,6 +73,18 @@ impl Lfo {
         LfoOutput {
             am: am << 1,
             pm_step: self.counter >> 2,
+        }
+    }
+
+    /// Read-only snapshot of the LFO state.
+    pub(crate) fn state(&self) -> crate::inspect::LfoState {
+        let output = self.output();
+        crate::inspect::LfoState {
+            enabled: self.enabled,
+            frequency: self.frequency,
+            counter: self.counter,
+            am: output.am,
+            pm_step: output.pm_step,
         }
     }
 }

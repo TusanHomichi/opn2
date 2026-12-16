@@ -183,9 +183,9 @@
 //!
 //! # Not modeled
 //!
-//! - The status busy flag (bit 7), which reads 0.
 //! - Writes landing within a sample rather than on its boundary (above),
-//!   and the LSI test registers (`$21`, `$2C`).
+//!   dropping writes that arrive while the busy flag is high, and the LSI
+//!   test registers (`$21`, `$2C`).
 //! - The analog output filter of any particular console.
 //!
 //! The model choices public documentation leaves open are listed where they
@@ -193,6 +193,7 @@
 //! the `channel` module) and the order of events within a sample (see
 //! [`Opn2::clock_native_sample`]).
 
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 // Exercise the getting-started code in the README alongside the API examples.
@@ -202,16 +203,21 @@ mod readme {}
 
 mod channel;
 mod envelope;
+mod inspect;
 mod key;
 mod lfo;
 mod operator;
 mod phase;
 mod registers;
 mod resample;
+mod resample_sinc;
 mod ssg;
 mod tables;
 mod timer;
 mod timing;
+
+pub use inspect::{ChannelState, EnvelopePhase, LfoState, OperatorState, TimerState};
+pub use resample::ResampleMode;
 
 use channel::Channel;
 use lfo::Lfo;
@@ -229,7 +235,23 @@ pub const PAL_MASTER_CLOCK_HZ: u32 = 7_600_489;
 /// Master clocks per native sample: 24 operator slots of 6 clocks each.
 pub const MASTER_CLOCKS_PER_SAMPLE: u32 = 144;
 
-const CHANNELS: usize = 6;
+/// Master clocks the status busy flag (bit 7) stays asserted after a data
+/// port write: 32 internal ticks of 6 master clocks each, from the die-shot
+/// reading and hardware tests.
+pub const BUSY_MASTER_CLOCKS: u32 = 192;
+
+/// Status register bit 7: the chip is busy after a data write.
+const STATUS_BUSY: u8 = 0x80;
+
+/// Number of FM channels on the chip (0..6; channel 5 is channel 6 / DAC).
+pub const CHANNEL_COUNT: usize = 6;
+
+/// Number of FM operators per channel (S1..=S4).
+pub const OPERATORS_PER_CHANNEL: usize = 4;
+
+const CHANNELS: usize = CHANNEL_COUNT;
+/// Bitmask covering all six channels.
+const ALL_CHANNELS_MASK: u8 = (1 << CHANNELS) - 1;
 /// Channel 3, the one with special and CSM modes.
 const CHANNEL_3: usize = 2;
 /// Channel 6, the one the DAC replaces.
@@ -306,10 +328,16 @@ pub struct Opn2 {
     dac_enabled: bool,
     dac_sample: u8,
     address: Address,
+    /// Remaining master clocks the status busy flag stays asserted.
+    busy_clocks: u32,
+    /// Master clocks accumulated toward the next 144-clock native sample.
+    master_clock_remainder: u32,
     /// Native samples until the next envelope update.
     eg_divider: u8,
     /// The 12-bit envelope update counter, which skips 0 on overflow.
     eg_counter: u16,
+    /// Host mixer mute mask (bits 0..=5 mute channels 1..=6 in the output).
+    channel_mute_mask: u8,
     resampler: Resampler,
 }
 
@@ -329,15 +357,36 @@ impl Opn2 {
     pub fn with_master_clock(mut self, master_clock_hz: u32) -> Self {
         assert!(master_clock_hz > 0, "the master clock must be positive");
         self.master_clock_hz = master_clock_hz;
-        self.resampler = Resampler::default();
+        self.resampler = Resampler::new(self.resampler.mode);
         self
+    }
+
+    /// Selects the resampling filter used by [`Opn2::render_stereo_f32`] and
+    /// [`Opn2::render_stereo_i16`], restarting the resampler.
+    #[must_use]
+    pub fn with_resample_mode(mut self, mode: ResampleMode) -> Self {
+        self.set_resample_mode(mode);
+        self
+    }
+
+    /// Changes the resampling filter used by [`Opn2::render_stereo_f32`] and
+    /// [`Opn2::render_stereo_i16`]. Changing modes restarts the resampler.
+    pub fn set_resample_mode(&mut self, mode: ResampleMode) {
+        if self.resampler.mode != mode {
+            self.resampler = Resampler::new(mode);
+        }
+    }
+
+    /// The active resampling filter mode.
+    pub fn resample_mode(&self) -> ResampleMode {
+        self.resampler.mode
     }
 
     fn power_on(variant: ChipVariant, master_clock_hz: u32) -> Self {
         Opn2 {
             variant,
             master_clock_hz,
-            channels: std::array::from_fn(Channel::new),
+            channels: core::array::from_fn(Channel::new),
             special: SpecialPitches::default(),
             channel3_mode: 0,
             lfo: Lfo::default(),
@@ -345,16 +394,24 @@ impl Opn2 {
             dac_enabled: false,
             dac_sample: DAC_MIDPOINT,
             address: Address::default(),
+            busy_clocks: 0,
+            master_clock_remainder: 0,
             eg_divider: EG_RESET_DIVIDER,
             eg_counter: 0,
+            channel_mute_mask: 0,
             resampler: Resampler::default(),
         }
     }
 
     /// Returns the chip to its power-on state: every register, envelope,
-    /// phase, timer and the resampler. The variant and clock stay.
+    /// phase, timer and the resampler. The variant, clock, resample mode and
+    /// host channel mute mask stay.
     pub fn reset(&mut self) {
+        let mute_mask = self.channel_mute_mask;
+        let resample_mode = self.resampler.mode;
         *self = Self::power_on(self.variant, self.master_clock_hz);
+        self.channel_mute_mask = mute_mask;
+        self.resampler = Resampler::new(resample_mode);
     }
 
     /// The DAC variant.
@@ -375,8 +432,10 @@ impl Opn2 {
     /// A write through the chip's four bus ports. Port 0 latches a bank 0
     /// register address and port 2 a bank 1 address. Ports 1 and 3 both
     /// write data to whichever bank and register the latch holds, as
-    /// Nemesis's notes found. The chip decodes only address lines A1-A0, so
-    /// `port` is taken modulo 4.
+    /// Nemesis's notes found, and assert the status busy flag for
+    /// [`BUSY_MASTER_CLOCKS`] (192) master clocks. Writes arriving while
+    /// busy are still applied rather than dropped. The chip decodes only
+    /// address lines A1-A0, so `port` is taken modulo 4.
     pub fn write_port(&mut self, port: u8, value: u8) {
         match port & 3 {
             0 => {
@@ -391,14 +450,18 @@ impl Opn2 {
                     register: value,
                 }
             }
-            _ => self.apply_register(self.address.bank, self.address.register, value),
+            _ => {
+                self.busy_clocks = BUSY_MASTER_CLOCKS;
+                self.apply_register(self.address.bank, self.address.register, value);
+            }
         }
     }
 
     /// Writes `value` to register `reg` of bank `port` (0 or 1). This is the
     /// same as an address write and a data write through
     /// [`Opn2::write_port`], so it leaves the address latch pointing at
-    /// `reg`. Any other `port` names no bank, and the write is ignored.
+    /// `reg` and asserts the status busy flag. Any other `port` names no
+    /// bank, and the write is ignored.
     pub fn write_register(&mut self, port: u8, reg: u8, value: u8) {
         if port > 1 {
             return;
@@ -407,10 +470,52 @@ impl Opn2 {
         self.write_port(port * 2 + 1, value);
     }
 
-    /// The status byte: bit 0 is timer A's flag and bit 1 timer B's. The
-    /// busy flag (bit 7) is not modeled.
+    /// The status byte: bit 0 is timer A's flag, bit 1 is timer B's flag,
+    /// and bit 7 is the busy flag (asserted for [`BUSY_MASTER_CLOCKS`]
+    /// master clocks after a data write). Unused bits 6-2 read as 0.
     pub fn read_status(&self) -> u8 {
-        self.timers.status()
+        let busy = if self.busy_clocks > 0 { STATUS_BUSY } else { 0 };
+        self.timers.status() | busy
+    }
+
+    /// Whether the status busy flag (bit 7) is currently asserted.
+    pub fn is_busy(&self) -> bool {
+        self.busy_clocks > 0
+    }
+
+    /// A read through the chip's four bus ports (`port` taken modulo 4).
+    ///
+    /// Port 0 returns [`Opn2::read_status`] on both variants. On
+    /// [`ChipVariant::Ym2612Discrete`], address lines A1-A0 are ignored on
+    /// reads, so ports 1-3 return the same status byte. On
+    /// [`ChipVariant::Ym3438Cmos`], only port 0 returns status and ports
+    /// 1-3 return 0.
+    pub fn read_port(&self, port: u8) -> u8 {
+        match (self.variant, port & 3) {
+            (ChipVariant::Ym2612Discrete, _) | (ChipVariant::Ym3438Cmos, 0) => self.read_status(),
+            (ChipVariant::Ym3438Cmos, _) => 0,
+        }
+    }
+
+    /// Master clocks accumulated toward the next native sample via
+    /// [`Opn2::advance_master_clocks`], always less than
+    /// [`MASTER_CLOCKS_PER_SAMPLE`].
+    pub fn pending_master_clocks(&self) -> u32 {
+        self.master_clock_remainder
+    }
+
+    /// Advances the chip by `clocks` master clock cycles, updating the busy
+    /// flag at master-clock resolution and calling `on_sample` with each
+    /// native stereo sample produced whenever [`MASTER_CLOCKS_PER_SAMPLE`]
+    /// (144) master clocks elapse.
+    pub fn advance_master_clocks(&mut self, clocks: u32, mut on_sample: impl FnMut([i32; 2])) {
+        self.busy_clocks = self.busy_clocks.saturating_sub(clocks);
+        let total = u64::from(self.master_clock_remainder) + u64::from(clocks);
+        let samples = total / u64::from(MASTER_CLOCKS_PER_SAMPLE);
+        self.master_clock_remainder = (total % u64::from(MASTER_CLOCKS_PER_SAMPLE)) as u32;
+        for _ in 0..samples {
+            on_sample(self.clock_native_sample_inner());
+        }
     }
 
     /// Each operator's active pitch register pair on channel `index`.
@@ -424,6 +529,97 @@ impl Opn2 {
         } else {
             [pitch; channel::OPERATORS]
         }
+    }
+
+    /// Sets the host channel mute bitmask (bits 0..=5 correspond to channels
+    /// 1..=6; higher bits are ignored).
+    ///
+    /// Muted channels continue running internally (envelopes, phase, timers
+    /// and DAC state advance normally) and contribute `[0, 0]` to the output
+    /// without altering synthesis state. Unlike clearing `$B4` pan bits on a
+    /// discrete YM2612, host muting omits the ladder's DC rail leak as well.
+    /// Host mutes persist across [`Opn2::reset`].
+    pub fn set_channel_mute_mask(&mut self, mask: u8) {
+        self.channel_mute_mask = mask & ALL_CHANNELS_MASK;
+    }
+
+    /// The host channel mute bitmask (bits 0..=5 for channels 1..=6).
+    pub fn channel_mute_mask(&self) -> u8 {
+        self.channel_mute_mask
+    }
+
+    /// Mutes or unmutes one channel (`0..6`) in the host mix.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `channel >= CHANNEL_COUNT`.
+    pub fn set_channel_muted(&mut self, channel: usize, muted: bool) {
+        assert!(channel < CHANNELS, "channel index {channel} out of range");
+        let bit = 1u8 << channel;
+        if muted {
+            self.channel_mute_mask |= bit;
+        } else {
+            self.channel_mute_mask &= !bit;
+        }
+    }
+
+    /// Whether channel `channel` (`0..6`) is muted in the host mix.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `channel >= CHANNEL_COUNT`.
+    pub fn is_channel_muted(&self, channel: usize) -> bool {
+        assert!(channel < CHANNELS, "channel index {channel} out of range");
+        self.channel_mute_mask & (1u8 << channel) != 0
+    }
+
+    /// Read-only snapshot of one channel (`0..6`) and its four operators.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `channel >= CHANNEL_COUNT`.
+    pub fn channel_state(&self, channel: usize) -> ChannelState {
+        assert!(channel < CHANNELS, "channel index {channel} out of range");
+        self.channels[channel].state()
+    }
+
+    /// Read-only snapshot of the global LFO (`$22`).
+    pub fn lfo_state(&self) -> LfoState {
+        self.lfo.state()
+    }
+
+    /// Read-only snapshot of Timers A and B (`$24`..=`$27`).
+    pub fn timer_state(&self) -> TimerState {
+        self.timers.state()
+    }
+
+    /// Whether channel 6's 8-bit PCM DAC (`$2B` bit 7) is enabled.
+    pub fn dac_enabled(&self) -> bool {
+        self.dac_enabled
+    }
+
+    /// The current 8-bit unsigned PCM sample latched in `$2A`.
+    pub fn dac_sample(&self) -> u8 {
+        self.dac_sample
+    }
+
+    /// Channel 3's mode bits (`$27` bits 7-6: 0 normal, 1 or 3 special, 2 CSM).
+    pub fn channel3_mode(&self) -> u8 {
+        self.channel3_mode
+    }
+
+    /// Channel 3's special-mode pitches (`$A8`..=`$AE`) as `(fnum, block)`
+    /// for S1, S2 and S3. S4 uses channel 3's main pitch in [`Opn2::channel_state`].
+    pub fn special_pitches(&self) -> [(u16, u8); 3] {
+        self.special.pitches()
+    }
+
+    /// Runs one native sample (144 master clocks) and returns each channel's
+    /// individual `[left, right]` 9-bit DAC output. Muted channels return
+    /// `[0, 0]`. Summing the six pairs equals [`Opn2::clock_native_sample`].
+    pub fn clock_native_channels(&mut self) -> [[i32; 2]; CHANNEL_COUNT] {
+        self.busy_clocks = self.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+        self.clock_native_channels_inner()
     }
 
     /// Runs one native sample (144 master clocks) and returns its
@@ -444,6 +640,21 @@ impl Opn2 {
     /// The DAC's level replaces channel 6's past that delay, so its pan bits
     /// still take it.
     pub fn clock_native_sample(&mut self) -> [i32; 2] {
+        self.busy_clocks = self.busy_clocks.saturating_sub(MASTER_CLOCKS_PER_SAMPLE);
+        self.clock_native_sample_inner()
+    }
+
+    fn clock_native_sample_inner(&mut self) -> [i32; 2] {
+        let channels = self.clock_native_channels_inner();
+        let mut output = [0; 2];
+        for [left, right] in channels {
+            output[0] += left;
+            output[1] += right;
+        }
+        output
+    }
+
+    fn clock_native_channels_inner(&mut self) -> [[i32; 2]; CHANNELS] {
         let timer_a_overflow = self.timers.clock();
         let csm_key = timer_a_overflow && self.channel3_mode == MODE_CSM;
         let lfo = self.lfo.output();
@@ -456,8 +667,8 @@ impl Opn2 {
             self.eg_divider -= 1;
         }
 
-        let mut output = [0; 2];
-        for index in 0..CHANNELS {
+        let mut output = [[0; 2]; CHANNELS];
+        for (index, slot) in output.iter_mut().enumerate() {
             let pitches = self.channel_pitches(index);
             let extra_key = csm_key && index == CHANNEL_3;
             let channel = &mut self.channels[index];
@@ -466,8 +677,12 @@ impl Opn2 {
                 let offset = i32::from(self.dac_sample) - i32::from(DAC_MIDPOINT);
                 panned.level = offset << DAC_LEVEL_SHIFT;
             }
-            output[0] += self.variant.dac_output(panned.level, panned.left);
-            output[1] += self.variant.dac_output(panned.level, panned.right);
+            if self.channel_mute_mask & (1u8 << index) == 0 {
+                *slot = [
+                    self.variant.dac_output(panned.level, panned.left),
+                    self.variant.dac_output(panned.level, panned.right),
+                ];
+            }
         }
         self.special.end_boundary();
         output
@@ -481,14 +696,15 @@ impl Opn2 {
         })
     }
 
-    /// Fills `out` with `[left, right]` frames at `sample_rate_hz`, linearly
-    /// interpolated between native samples and scaled so ±2048 native is
-    /// ±1.0. Calls continue exactly where the last one stopped, so splitting
-    /// a render into chunks changes nothing.
+    /// Fills `out` with `[left, right]` frames at `sample_rate_hz`, resampled
+    /// using the active [`ResampleMode`] and scaled so ±2048 native is ±1.0.
+    /// Calls continue exactly where the last one stopped, so splitting a
+    /// render into chunks changes nothing.
     ///
-    /// The resampler runs two native samples ahead of its output. Mixing this
-    /// with direct [`Opn2::clock_native_sample`] calls skips those samples
-    /// from the resampled stream.
+    /// The resampler buffers native samples ahead of its output (two in
+    /// [`ResampleMode::Linear`], seventeen in [`ResampleMode::BandLimited`]).
+    /// Mixing this with direct [`Opn2::clock_native_sample`] calls skips
+    /// those samples from the resampled stream.
     ///
     /// # Panics
     ///
@@ -496,6 +712,21 @@ impl Opn2 {
     pub fn render_stereo_f32(&mut self, sample_rate_hz: u32, out: &mut [[f32; 2]]) {
         let mut resampler = self.resampler;
         resampler.render(self.master_clock_hz, sample_rate_hz, out, || {
+            self.clock_native_sample()
+        });
+        self.resampler = resampler;
+    }
+
+    /// Fills `out` with 16-bit PCM `[left, right]` frames at `sample_rate_hz`,
+    /// resampled using the active [`ResampleMode`] and scaled so ±1.0 maps to
+    /// ±32768 (rounded and clamped to `i16::MIN..=i16::MAX`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `sample_rate_hz` is 0.
+    pub fn render_stereo_i16(&mut self, sample_rate_hz: u32, out: &mut [[i16; 2]]) {
+        let mut resampler = self.resampler;
+        resampler.render_i16(self.master_clock_hz, sample_rate_hz, out, || {
             self.clock_native_sample()
         });
         self.resampler = resampler;
