@@ -7,18 +7,22 @@ registers or bus ports, advance the chip, and read stereo samples. It
 models six four-operator channels, the channel 6 PCM input, timers, the LFO
 and SSG envelopes. The discrete YM2612 and linear YM3438 have distinct DACs.
 
-The library uses only the Rust standard library, forbids unsafe code and
+The library is `#![no_std]` with no dependencies, forbids unsafe code and
 has an [MIT license](LICENSE). It runs without a ROM, audio device, external
 chip library or emulator frontend.
 
 ## Hear it
 
-With Rust 1.88 or later, run the [two-operator example](examples/tone.rs).
+With Rust 1.88 or later, run the [two-operator example](examples/tone.rs),
+render an uncompressed Mega Drive [`.vgm` file](examples/vgm.rs), or run the
+[throughput benchmark](examples/bench.rs):
 
 ```sh
 git clone https://github.com/TusanHomichi/opn2.git
 cd opn2
 cargo run --release --example tone -- tone.wav
+cargo run --release --example vgm -- track.vgm track.wav
+cargo run --release --example bench
 ```
 
 Open `tone.wav` in a player. You should hear a one-second stereo example
@@ -58,23 +62,30 @@ resampler at the same phase. For real-time use, build with optimizations.
 | If your host needs | Use |
 | --- | --- |
 | Register writes by bank (0 or 1) | `write_register(bank, register, value)` |
-| The four physical address and data ports | `write_port(port, value)` |
-| Native stereo DAC levels or 16-bit PCM | `clock_native_sample()` or `clock_sample_i16()` |
-| Interleaved stereo frames at a host rate | `render_stereo_f32(rate_hz, &mut frames)` |
+| Physical bus port reads and writes | `write_port(port, value)` and `read_port(port)` |
+| Master-clock stepping with busy flag | `advance_master_clocks(clocks, on_sample)` and `read_status()` |
+| Native stereo, 16-bit PCM, or per-channel output | `clock_native_sample()`, `clock_sample_i16()`, or `clock_native_channels()` |
+| Resampled stereo frames (`f32` or `i16`) | `render_stereo_f32(rate_hz, &mut frames)` or `render_stereo_i16(...)` |
+| Anti-aliased resampling | `with_resample_mode(ResampleMode::BandLimited)` |
+| Host channel muting and state inspection | `set_channel_muted(ch, muted)`, `channel_state(ch)`, `lfo_state()`, `timer_state()` |
+| Deterministic binary save states | `save_state()` / `save_state_into(&mut buf)` and `load_state(&buf)` |
 | A different master clock | `Opn2::new(variant).with_master_clock(hz)` |
 
 ## Timing and fidelity
 
 Each native frame takes 144 master clocks. The default is the NTSC clock.
 A register write takes effect at a native sample boundary with a
-register-specific pipeline delay. Use native stepping to schedule writes
-precisely. The linear resampler holds two native samples of lookahead, so
-mixing direct and resampled calls on the same instance skips samples.
+register-specific pipeline delay; data port writes assert the status busy
+flag (bit 7) for 192 master clocks (32 internal ticks). Use native or
+master-clock stepping to schedule writes and poll status precisely. The
+resampler buffers native samples ahead of its output (2 in linear mode, 17
+in band-limited mode), so mixing direct and resampled calls on the same
+instance skips samples.
 
 The discrete DAC has a nonzero output at rest. Choose
 `ChipVariant::Ym3438Cmos` for a linear DAC with a zero baseline. The model
-omits within-sample bus timing, the busy flag, LSI test registers and
-console-specific analog filtering.
+omits within-sample bus skew, dropping writes while busy, LSI test registers
+and console-specific analog filtering.
 
 This is an independent implementation derived from public documentation,
 published hardware research and black-box comparisons with Nuked OPN2.
