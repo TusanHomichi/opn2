@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "4vncqqxt3qc1fndwrv82xkjsr3",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 7,
+  "url": "https://github.com/TusanHomichi/opn2/pull/7",
+  "summary": "timing: apply alternating envelope inversion on the threshold sample",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "2cdbb2746dded66ef57a7a95a7f46aa9ea3a494cb4a6c75b07aa4c54ff842c46",
+    "before": "6bde6eac0f249b9fc35755f71ec5c5320a9e15f3",
+    "after": "f6f9efd698c2a5b2d59e0f1b14949e33ec46e04c",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797217236000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49201543588/job/151360041610"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49201543588/job/151360041590"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49201543588/job/151360041543"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49201543588/job/151360041483"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49201543588/job/151360041365"
+    }
+  ]
+}

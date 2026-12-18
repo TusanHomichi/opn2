@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "43b2varrq86kvhepp5k1cjc2ha",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 3,
+  "url": "https://github.com/TusanHomichi/opn2/pull/3",
+  "summary": "timing: latch key scaling and envelope rates together",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "a59a34af8ef029a4460a0b53503f3357d14cf0e68e0d1e3698cac9c48abb7bfa",
+    "before": "4987578edd600c839c6b409d9186a017c25d229f",
+    "after": "58bdd7e20c0f165fc25ffc865f558c6bd6e4b3c2",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797202004000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49174177912/job/151271727252"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49174177912/job/151271727250"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49174177912/job/151271727222"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49174177912/job/151271727111"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49174177912/job/151271726943"
+    }
+  ]
+}

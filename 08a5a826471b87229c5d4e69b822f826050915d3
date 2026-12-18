@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "377j185fch7a88dyg1jrmy8405",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 5,
+  "url": "https://github.com/TusanHomichi/opn2/pull/5",
+  "summary": "timing: latch pitch for envelope updates and simultaneous key writes",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "ba3c8b159111c102af1a8afef5ce1f888b0ed85eda4384050c35ba74fce5ba86",
+    "before": "7092ed3adb030d67a4b17d83d7756c31e11bb7ac",
+    "after": "08a5a826471b87229c5d4e69b822f826050915d3",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797211153000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49190355875/job/151323790421"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49190355875/job/151323790367"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49190355875/job/151323790280"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49190355875/job/151323790267"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49190355875/job/151323789979"
+    }
+  ]
+}

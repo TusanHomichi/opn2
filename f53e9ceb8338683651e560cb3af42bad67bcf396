@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "64ebyqmd9haf9hbyhk3z7sqsvd",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 8,
+  "url": "https://github.com/TusanHomichi/opn2/pull/8",
+  "summary": "timing: sample the inverted SSG release level before the envelope step",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "af64186af00e0ea69f909d0a5c3c07a95500df1200e851639436db4593091cde",
+    "before": "f6f9efd698c2a5b2d59e0f1b14949e33ec46e04c",
+    "after": "f53e9ceb8338683651e560cb3af42bad67bcf396",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797221362000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49210055573/job/151387416904"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49210055573/job/151387416890"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49210055573/job/151387416883"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49210055573/job/151387416810"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49210055573/job/151387416653"
+    }
+  ]
+}

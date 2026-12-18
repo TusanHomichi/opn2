@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "72rvrnj3y3svrm66g4j9nrwtyr",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 4,
+  "url": "https://github.com/TusanHomichi/opn2/pull/4",
+  "summary": "timing: sample detune and amplitude modulation at their operator slots",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "2263e879f1eeef08f6fca323464b92873b3cfe2d57cfa5a9df98e34d5cb3ddda",
+    "before": "58bdd7e20c0f165fc25ffc865f558c6bd6e4b3c2",
+    "after": "7092ed3adb030d67a4b17d83d7756c31e11bb7ac",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797205247000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49179992292/job/151290331098"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49179992292/job/151290331058"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49179992292/job/151290331040"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49179992292/job/151290331010"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49179992292/job/151290330738"
+    }
+  ]
+}

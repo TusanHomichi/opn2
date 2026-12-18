@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "1kcv0ev5katjeff343evrf8nx0",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 2,
+  "url": "https://github.com/TusanHomichi/opn2/pull/2",
+  "summary": "docs: give the six carrier latencies and reproducible package checks",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "5e783b202883b04936f3c86250fb67403122ae92ea835820fa712e5a6fcaba0c",
+    "before": "878aef98c9638b6302b70273443fbf7a7e9c5019",
+    "after": "4987578edd600c839c6b409d9186a017c25d229f",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797197971000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49167149761/job/151249225603"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49167149761/job/151249225455"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49167149761/job/151249225433"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49167149761/job/151249225393"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49167149761/job/151249225222"
+    }
+  ]
+}

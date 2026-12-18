@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "1a0614tpe2wwtxmvv3zpv4rdt3",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 6,
+  "url": "https://github.com/TusanHomichi/opn2/pull/6",
+  "summary": "timing: sample sustain level with release rate and separate envelope turns",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "b8cf462b05a2ab8febda6881ee4fe26eb90c40f51fe870ff9408e33e8c46fb5d",
+    "before": "08a5a826471b87229c5d4e69b822f826050915d3",
+    "after": "6bde6eac0f249b9fc35755f71ec5c5320a9e15f3",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797214669000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49196904506/job/151344945035"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49196904506/job/151344944972"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49196904506/job/151344944860"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49196904506/job/151344944791"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49196904506/job/151344944603"
+    }
+  ]
+}

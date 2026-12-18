@@ -1,0 +1,61 @@
+{
+  "conary": "note v1",
+  "change": "5hk3c435q2ebs4he7yv4y159ke",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "opn2"
+  },
+  "pr": 9,
+  "url": "https://github.com/TusanHomichi/opn2/pull/9",
+  "summary": "timing: align SSG phase reset and release during slow attack",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "8e76491339e8ff909d96e902535bc8416c06f63eeaac1663d5b0f27d2c326502",
+    "before": "f53e9ceb8338683651e560cb3af42bad67bcf396",
+    "after": "7049696430e0f26a0db5adc6fb00cd7450212724",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797225648000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust 1.88.0)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49218425519/job/151414182839"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (macos-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49218425519/job/151414182470"
+    },
+    {
+      "kind": "ci",
+      "check": "quality",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49218425519/job/151414182421"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (ubuntu-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49218425519/job/151414182376"
+    },
+    {
+      "kind": "ci",
+      "check": "Tests (windows-latest, Rust stable)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/opn2/actions/runs/49218425519/job/151414182296"
+    }
+  ]
+}
